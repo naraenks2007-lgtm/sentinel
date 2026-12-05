@@ -1,0 +1,8 @@
+[
+  {
+    "name": "demo_api",
+    "listen": "0.0.0.0:8666",
+    "upstream": "demo-api:8001",
+    "enabled": true
+  }
+]

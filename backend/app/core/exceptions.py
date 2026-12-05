@@ -1,0 +1,71 @@
+"""Centralized exceptions and FastAPI error handlers."""
+
+import logging
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+
+from app.core.logging import correlation_id_var
+
+logger = logging.getLogger(__name__)
+
+
+class SentinelError(Exception):
+    """Base domain exception for Project Sentinel."""
+
+    def __init__(self, message: str, status_code: int = 400, code: str = "sentinel_error"):
+        self.message = message
+        self.status_code = status_code
+        self.code = code
+        super().__init__(message)
+
+
+class PolicyViolationError(SentinelError):
+    """Raised when a deterministic safety policy blocks an action."""
+
+    def __init__(self, message: str):
+        super().__init__(message=message, status_code=403, code="policy_violation")
+
+
+class ProviderUnavailableError(SentinelError):
+    """Raised when an external LLM or memory provider is unavailable."""
+
+    def __init__(self, message: str):
+        super().__init__(message=message, status_code=503, code="provider_unavailable")
+
+
+def register_exception_handlers(app: FastAPI) -> None:
+    """Register global exception handlers on the FastAPI app."""
+
+    @app.exception_handler(SentinelError)
+    async def handle_sentinel_error(_request: Request, exc: SentinelError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "error": exc.code,
+                "detail": exc.message,
+                "correlation_id": correlation_id_var.get("-"),
+            },
+        )
+
+    @app.exception_handler(HTTPException)
+    async def handle_http_exception(_request: Request, exc: HTTPException) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "error": "http_error",
+                "detail": exc.detail,
+                "correlation_id": correlation_id_var.get("-"),
+            },
+        )
+
+    @app.exception_handler(Exception)
+    async def handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
+        logger.exception("Unhandled backend error: %s", type(exc).__name__)
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": "internal_server_error",
+                "detail": "An unexpected internal error occurred.",
+                "correlation_id": correlation_id_var.get("-"),
+            },
+        )

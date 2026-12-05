@@ -1,0 +1,204 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: sentinel-postgres
+    environment:
+      POSTGRES_USER: sentinel
+      POSTGRES_PASSWORD: sentinel_dev_password
+      POSTGRES_DB: sentinel
+    ports:
+      - "5432:5432"
+    volumes:
+      - sentinel_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sentinel -d sentinel"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - sentinel-net
+
+  demo-postgres:
+    image: postgres:16-alpine
+    container_name: sentinel-demo-postgres
+    environment:
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo_dev_password
+      POSTGRES_DB: demo_orders
+    volumes:
+      - demo_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo -d demo_orders"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - sentinel-net
+
+  demo-api:
+    build:
+      context: ./demo/demo_app
+    container_name: sentinel-demo-api
+    environment:
+      DEMO_DATABASE_URL: postgresql+asyncpg://demo:demo_dev_password@demo-postgres:5432/demo_orders
+      DEMO_CONTROL_TOKEN: ${DEMO_CONTROL_TOKEN:-sentinel-demo-internal-token}
+      OTEL_ENDPOINT: http://otel-collector:4318
+      SENTINEL_OTLP_RECEIVER: http://sentinel-backend:8000/api/telemetry/otlp/traces
+    ports:
+      - "8001:8001"
+    depends_on:
+      demo-postgres:
+        condition: service_healthy
+    networks:
+      - sentinel-net
+
+  demo-worker:
+    build:
+      context: ./demo/demo_app
+    container_name: sentinel-demo-worker
+    command: ["uvicorn", "worker:app", "--host", "0.0.0.0", "--port", "8002"]
+    environment:
+      DEMO_CONTROL_TOKEN: ${DEMO_CONTROL_TOKEN:-sentinel-demo-internal-token}
+    ports:
+      - "8002:8002"
+    networks:
+      - sentinel-net
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.9.0
+    container_name: sentinel-toxiproxy
+    command: ["-host=0.0.0.0", "-config=/config/toxiproxy.json"]
+    volumes:
+      - ./infrastructure/toxiproxy/toxiproxy.json:/config/toxiproxy.json:ro
+    ports:
+      - "8474:8474"
+      - "8666:8666"
+    depends_on:
+      - demo-api
+    networks:
+      - sentinel-net
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: sentinel-prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=24h"
+    volumes:
+      - ./infrastructure/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    networks:
+      - sentinel-net
+
+  loki:
+    image: grafana/loki:3.2.1
+    container_name: sentinel-loki
+    command: ["-config.file=/etc/loki/local-config.yaml"]
+    volumes:
+      - ./infrastructure/loki/loki-config.yml:/etc/loki/local-config.yaml:ro
+    ports:
+      - "3100:3100"
+    networks:
+      - sentinel-net
+
+  promtail:
+    image: grafana/promtail:3.2.1
+    container_name: sentinel-promtail
+    command: ["-config.file=/etc/promtail/config.yml"]
+    volumes:
+      - ./infrastructure/loki/promtail-config.yml:/etc/promtail/config.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      - loki
+    networks:
+      - sentinel-net
+
+  tempo:
+    image: grafana/tempo:2.6.1
+    container_name: sentinel-tempo
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes:
+      - ./infrastructure/otel/tempo-config.yml:/etc/tempo.yaml:ro
+    ports:
+      - "3200:3200"
+    networks:
+      - sentinel-net
+
+  otel-collector:
+    image: otel/opentelemetry-collector:0.114.0
+    container_name: sentinel-otel-collector
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./infrastructure/otel/otel-collector-config.yml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+    depends_on:
+      - tempo
+    networks:
+      - sentinel-net
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: sentinel-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: sentinel_grafana
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./infrastructure/grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "3001:3000"
+    depends_on:
+      - prometheus
+      - loki
+      - tempo
+    networks:
+      - sentinel-net
+
+  sentinel-backend:
+    build:
+      context: ./backend
+    container_name: sentinel-backend
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+asyncpg://sentinel:sentinel_dev_password@postgres:5432/sentinel
+      DATABASE_SYNC_URL: postgresql+psycopg://sentinel:sentinel_dev_password@postgres:5432/sentinel
+      PROMETHEUS_URL: http://prometheus:9090
+      LOKI_URL: http://loki:3100
+      TEMPO_URL: http://tempo:3200
+      GRAFANA_URL: http://grafana:3000
+      OTEL_ENDPOINT: http://otel-collector:4318
+      DEMO_API_URL: http://demo-api:8001
+      DEMO_WORKER_URL: http://demo-worker:8002
+      TOXIPROXY_URL: http://toxiproxy:8474
+      ENABLE_DOCKER_RECOVERY: "false"
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - sentinel-net
+
+  sentinel-frontend:
+    build:
+      context: ./frontend
+    container_name: sentinel-frontend
+    ports:
+      - "5173:80"
+    depends_on:
+      - sentinel-backend
+    networks:
+      - sentinel-net
+
+volumes:
+  sentinel_pg_data:
+  demo_pg_data:
+
+networks:
+  sentinel-net:
+    driver: bridge
