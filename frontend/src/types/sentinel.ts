@@ -32,6 +32,9 @@ export interface IncidentItem {
   affected_services: string[];
   provenance: 'real' | 'simulated';
   detection_source: string;
+  acknowledged?: boolean;
+  acknowledged_by?: string | null;
+  verification_status?: string;
   first_observed_at: string;
   resolved_at: string | null;
   root_cause_summary: string | null;
@@ -105,8 +108,10 @@ export interface RemediationAction {
   description: string;
   allowed_target: string;
   risk_level: string;
+  risk_tier?: number;
   required_role: string;
   requires_approval: boolean;
+  auto_approve_policy?: boolean;
   timeout_seconds: number;
   preconditions: string[];
   rollback_notes: string;
@@ -122,6 +127,8 @@ export interface RecoveryExecution {
   rationale: string;
   expected_impact: string;
   risk_level: string;
+  risk_tier?: number;
+  policy_decision?: string;
   status: string;
   execution_output: Record<string, unknown>;
   error_message: string | null;

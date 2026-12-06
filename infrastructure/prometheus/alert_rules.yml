@@ -1,0 +1,63 @@
+groups:
+  - name: sentinel_demo_alerts
+    interval: 5s
+    rules:
+      - alert: DemoApiTargetDown
+        expr: up{job="demo-api"} == 0
+        for: 5s
+        labels:
+          severity: critical
+          service: demo-api
+        annotations:
+          summary: "Demo Orders API target is DOWN in Prometheus"
+          description: "Prometheus scrape of demo-api:8001 has been failing for >5s."
+
+      - alert: DemoWorkerTargetDown
+        expr: up{job="demo-worker"} == 0
+        for: 5s
+        labels:
+          severity: critical
+          service: demo-worker
+        annotations:
+          summary: "Demo Fulfillment Worker target is DOWN in Prometheus"
+          description: "Prometheus scrape of demo-worker:8002 has been failing for >5s."
+
+      - alert: DemoHighErrorRate
+        expr: 100 * (sum(rate(demo_http_requests_total{status=~"5.."}[1m])) / clamp_min(sum(rate(demo_http_requests_total[1m])), 0.0001)) > 5
+        for: 5s
+        labels:
+          severity: high
+          service: demo-api
+        annotations:
+          summary: "Demo API HTTP 5xx error rate exceeded 5%"
+          description: "Observed elevated 5xx responses on demo-api."
+
+      - alert: DemoHighLatency
+        expr: 1000 * (sum(rate(demo_http_request_duration_seconds_sum[1m])) / clamp_min(sum(rate(demo_http_request_duration_seconds_count[1m])), 0.0001)) > 500
+        for: 5s
+        labels:
+          severity: high
+          service: demo-api
+        annotations:
+          summary: "Demo API average latency exceeded 500ms"
+          description: "Observed elevated request duration on demo-api."
+
+      - alert: DemoCpuOverload
+        expr: avg(demo_simulated_cpu_percent) >= 80
+        for: 5s
+        labels:
+          severity: high
+          service: demo-api
+        annotations:
+          summary: "Demo API CPU utilization >= 80%"
+          description: "Demo API simulated/observed CPU usage breached threshold."
+
+      - alert: DemoMemoryPressure
+        expr: avg(demo_simulated_memory_percent) >= 82
+        for: 5s
+        labels:
+          severity: high
+          service: demo-api
+        annotations:
+          summary: "Demo API memory utilization >= 82%"
+          description: "Demo API memory usage breached threshold."

@@ -125,7 +125,16 @@ async def start_fault_experiment(
                         },
                     )
                     if r.status_code in (200, 201):
-                        fault_dispatch_result = {"via": "toxiproxy", "toxic": r.json()}
+                        # Route traffic through Toxiproxy proxy listener (port 8666) so latency hits demo-api metrics
+                        proxy_base = settings.TOXIPROXY_URL.rstrip("/").replace(":8474", ":8666")
+                        proxy_codes = []
+                        for _ in range(6):
+                            try:
+                                pr = await client.get(f"{proxy_base}/orders", timeout=5.0)
+                                proxy_codes.append(pr.status_code)
+                            except Exception:
+                                proxy_codes.append(0)
+                        fault_dispatch_result = {"via": "toxiproxy", "toxic": r.json(), "proxy_probes": proxy_codes}
                     else:
                         raise RuntimeError("Toxiproxy proxy not registered")
                 except Exception:
@@ -136,7 +145,7 @@ async def start_fault_experiment(
                     )
                     fault_dispatch_result = {"via": "demo_api_fallback", "status": r.status_code}
             elif scenario_key == "traffic_spike":
-                # Generate bounded async load burst against isolated demo-api /orders
+                # Generate bounded concurrent load burst against isolated demo-api /orders
                 async def _hit() -> int:
                     try:
                         resp = await client.get(f"{demo_api}/orders")
@@ -144,7 +153,7 @@ async def start_fault_experiment(
                     except Exception:
                         return 0
 
-                codes = await asyncio.gather(*[_hit() for _ in range(25)])
+                codes = await asyncio.gather(*[_hit() for _ in range(65)])
                 fault_dispatch_result = {"via": "async_load_burst", "requests_sent": len(codes)}
             else:
                 r = await client.post(
@@ -154,8 +163,8 @@ async def start_fault_experiment(
                 )
                 r.raise_for_status()
                 fault_dispatch_result = r.json()
-                # Generate a few requests so Prometheus/Loki/OTel immediately observe the fault
-                for _ in range(5):
+                # Generate requests so Prometheus/Loki/OTel immediately observe the fault
+                for _ in range(10):
                     try:
                         await client.get(f"{demo_api}/orders")
                     except Exception:

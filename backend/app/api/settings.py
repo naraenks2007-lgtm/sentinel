@@ -26,7 +26,7 @@ async def health_check(db: AsyncSession = Depends(get_db)):
     return {
         "status": "healthy" if db_ok else "degraded",
         "database": "connected" if db_ok else "unavailable",
-        "ollama_enabled": False,
+        "ollama_enabled": get_settings().OLLAMA_ENABLED,
     }
 
 
@@ -68,7 +68,7 @@ async def get_settings_status(
         ],
         "security": {
             "secrets_exposed_to_browser": False,
-            "ollama_dependency": False,
+            "ollama_dependency": settings.OLLAMA_ENABLED,
             "recovery_requires_human_approval": True,
         },
     }

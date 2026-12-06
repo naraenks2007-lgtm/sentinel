@@ -41,6 +41,10 @@ class Incident(Base, TimestampMixin):
     first_observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     root_cause_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    acknowledged: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    acknowledged_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    verification_status: Mapped[str] = mapped_column(String(32), default="NOT_STARTED", nullable=False)
 
 
 class IncidentEvent(Base):
@@ -68,7 +72,7 @@ class InvestigationSession(Base, TimestampMixin):
     workspace_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
-    status: Mapped[str] = mapped_column(String(32), default="running", nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="PENDING", nullable=False)
     triggered_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
     provider_used: Mapped[str | None] = mapped_column(String(48), nullable=True)
     model_used: Mapped[str | None] = mapped_column(String(120), nullable=True)
@@ -77,6 +81,9 @@ class InvestigationSession(Base, TimestampMixin):
     abstained: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     missing_evidence: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     coordinator_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     backtracking_graph: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
 

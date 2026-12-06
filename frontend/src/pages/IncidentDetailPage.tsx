@@ -1,14 +1,25 @@
 import React, { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
-import { BrainCircuit, CheckCircle2, FileText, ShieldAlert, XCircle } from 'lucide-react';
+import { BrainCircuit, Check, CheckCircle2, FileText, RotateCcw, ShieldAlert, Wrench, XCircle } from 'lucide-react';
 import { StatusBadge } from '../components/StatusBadge';
 import { apiFetch } from '../services/api';
 import type { IncidentItem } from '../types/sentinel';
 
 interface IncidentDetailPayload {
   incident: IncidentItem;
-  alerts: Array<{ id: string; metric_name: string; observed_value: number; severity: string; message: string; source: string; provenance: string }>;
-  agent_findings: Array<{ id: string; agent_name: string; summary: string; missing_evidence: string[]; provider_used: string | null }>;
+  latest_investigation?: {
+    id: string;
+    status: string;
+    abstained: boolean;
+    provider_used: string | null;
+    model_used: string | null;
+    error_message: string | null;
+    missing_evidence: string[];
+    coordinator_summary: string | null;
+    duration_ms: number | null;
+  } | null;
+  alerts: Array<{ id: string; metric_name: string; observed_value: number; severity: string; message: string; source: string; provenance: string; acknowledged?: boolean }>;
+  agent_findings: Array<{ id: string; agent_name: string; summary: string; missing_evidence: string[]; provider_used: string | null; model_used?: string | null }>;
   hypotheses: Array<{
     id: string;
     rank: number;
@@ -20,8 +31,26 @@ interface IncidentDetailPayload {
     contradictory_evidence: string[];
     recommended_action_id: string | null;
   }>;
-  recoveries: Array<{ id: string; action_key: string; target_service: string; risk_level: string; status: string; rationale: string; error_message: string | null }>;
-  verifications: Array<{ id: string; outcome: string; health_check_passed: boolean; summary: string; verified_at: string }>;
+  recoveries: Array<{
+    id: string;
+    action_key: string;
+    target_service: string;
+    risk_level: string;
+    risk_tier?: number;
+    policy_decision?: string;
+    status: string;
+    rationale: string;
+    error_message: string | null;
+  }>;
+  verifications: Array<{
+    id: string;
+    status?: string;
+    outcome: string;
+    health_check_passed: boolean;
+    summary: string;
+    next_recommendation?: string | null;
+    verified_at: string;
+  }>;
 }
 
 export function IncidentDetailPage() {
@@ -30,130 +59,207 @@ export function IncidentDetailPage() {
   const [timeline, setTimeline] = useState<Array<{ id: string; event_type: string; actor: string; summary: string; created_at: string }>>([]);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   async function load() {
     if (!id) return;
-    const [d, tl] = await Promise.all([
-      apiFetch<IncidentDetailPayload>(`/api/incidents/${id}`),
-      apiFetch<Array<{ id: string; event_type: string; actor: string; summary: string; created_at: string }>>(`/api/incidents/${id}/timeline`),
-    ]);
-    setDetail(d);
-    setTimeline(tl);
+    setError(null);
+    try {
+      const [d, tl] = await Promise.all([
+        apiFetch<IncidentDetailPayload>(`/api/incidents/${id}`),
+        apiFetch<Array<{ id: string; event_type: string; actor: string; summary: string; created_at: string }>>(`/api/incidents/${id}/timeline`),
+      ]);
+      setDetail(d);
+      setTimeline(tl);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load incident details');
+    }
   }
 
   useEffect(() => {
     load();
   }, [id]);
 
-  async function runInvestigate() {
-    if (!id) return;
+  async function runAction(fn: () => Promise<void>) {
     setBusy(true);
+    setError(null);
     setFeedback(null);
     try {
-      const res = await apiFetch<{ status: string; abstained: boolean; message?: string }>(`/api/incidents/${id}/investigate`, { method: 'POST' });
-      setFeedback(res.abstained ? `Abstained: ${res.message}` : `Investigation complete (${res.status})`);
-      await load();
+      await fn();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Operation failed');
     } finally {
       setBusy(false);
     }
+  }
+
+  async function runInvestigate() {
+    if (!id) return;
+    await runAction(async () => {
+      const res = await apiFetch<{ status: string; abstained: boolean; message?: string }>(`/api/incidents/${id}/investigate`, { method: 'POST' });
+      setFeedback(`Investigation state: ${res.status}${res.message ? ` — ${res.message}` : ''}`);
+      await load();
+    });
+  }
+
+  async function handleAcknowledge() {
+    if (!id) return;
+    await runAction(async () => {
+      await apiFetch(`/api/incidents/${id}/acknowledge`, { method: 'POST' });
+      setFeedback('Incident and alerts acknowledged.');
+      await load();
+    });
+  }
+
+  async function handleEscalate() {
+    if (!id) return;
+    await runAction(async () => {
+      await apiFetch(`/api/incidents/${id}/escalate`, { method: 'POST' });
+      setFeedback('Incident escalated and report updated.');
+      await load();
+    });
   }
 
   async function handleApprove(execId: string) {
-    setBusy(true);
-    try {
+    await runAction(async () => {
       await apiFetch(`/api/recovery/${execId}/approve`, { method: 'POST', body: JSON.stringify({ comment: 'Approved by operator' }) });
       await load();
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   async function handleReject(execId: string) {
-    setBusy(true);
-    try {
+    await runAction(async () => {
       await apiFetch(`/api/recovery/${execId}/reject`, { method: 'POST', body: JSON.stringify({ comment: 'Rejected by operator' }) });
       await load();
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   async function handleExecute(execId: string) {
-    setBusy(true);
-    try {
+    await runAction(async () => {
       await apiFetch(`/api/recovery/${execId}/execute`, { method: 'POST' });
+      setFeedback('Recovery executed. Run independent verification to confirm service recovery.');
       await load();
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   async function handleVerify(execId?: string) {
     if (!id) return;
-    setBusy(true);
-    try {
+    await runAction(async () => {
       const qs = execId ? `?recovery_execution_id=${execId}` : '';
-      const res = await apiFetch<{ outcome: string }>(`/api/incidents/${id}/verify${qs}`, { method: 'POST' });
-      setFeedback(`Verification outcome: ${res.outcome}`);
+      const res = await apiFetch<{ status?: string; outcome: string }>(`/api/incidents/${id}/verify${qs}`, { method: 'POST' });
+      setFeedback(`Verification ${res.status || res.outcome}: ${res.outcome}`);
       await load();
-    } finally {
-      setBusy(false);
-    }
+    });
+  }
+
+  async function handleAiRecover() {
+    if (!id) return;
+    await runAction(async () => {
+      const res = await apiFetch<{
+        incident_status: string;
+        recovery?: { action_key: string; status: string; error_message?: string | null } | null;
+        verification?: { status: string; outcome: string; summary: string } | null;
+      }>(`/api/incidents/${id}/recover`, { method: 'POST' });
+      const actionNote = res.recovery ? `${res.recovery.action_key} (${res.recovery.status})` : 'no action';
+      const verNote = res.verification ? `Verification ${res.verification.status} (${res.verification.outcome})` : '';
+      setFeedback(`AI Recovery: ${actionNote}. ${verNote}`.trim());
+      await load();
+    });
   }
 
   async function handleGenerateReport() {
     if (!id) return;
-    setBusy(true);
-    try {
+    await runAction(async () => {
       await apiFetch('/api/reports/generate', { method: 'POST', body: JSON.stringify({ incident_id: id, report_format: 'markdown' }) });
-      setFeedback('Incident report generated. View and download it on the Reports page.');
-    } finally {
-      setBusy(false);
-    }
+      setFeedback('Incident report refreshed with latest incident data.');
+    });
   }
 
+  if (error && !detail) {
+    return (
+      <div className="rounded border border-rose-500/40 bg-rose-500/10 p-4 text-xs text-rose-300">
+        {error}
+        <button onClick={load} className="ml-3 rounded bg-rose-600 px-2.5 py-1 text-white">Retry</button>
+      </div>
+    );
+  }
   if (!detail) return <div className="text-sm text-slate-400">Loading incident details...</div>;
-  const { incident } = detail;
+
+  const { incident, latest_investigation: inv } = detail;
   const lastExecuted = detail.recoveries.find((r) => r.status === 'executed');
+  const invStatus = inv?.status || 'NOT_STARTED';
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="font-mono text-sm font-bold text-sky-400">{incident.incident_code}</span>
             <StatusBadge label={incident.severity} />
             <StatusBadge label={incident.status} />
+            <StatusBadge label={`Inv: ${invStatus}`} />
+            <StatusBadge label={`Verify: ${incident.verification_status || 'NOT_STARTED'}`} />
             <StatusBadge label={incident.provenance} />
           </div>
           <h1 className="mt-1 text-xl font-semibold text-white">{incident.title}</h1>
           <p className="mt-1 text-xs text-slate-400">{incident.description}</p>
         </div>
         <div className="flex flex-wrap gap-2">
+          {!incident.acknowledged && (
+            <button onClick={handleAcknowledge} disabled={busy} className="flex items-center gap-1.5 rounded border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700">
+              <Check className="h-3.5 w-3.5" /> Acknowledge
+            </button>
+          )}
           <button onClick={runInvestigate} disabled={busy} className="flex items-center gap-1.5 rounded bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50">
-            <BrainCircuit className="h-3.5 w-3.5" /> Investigate with AI Agents
+            {invStatus === 'FAILED' || invStatus === 'INSUFFICIENT_EVIDENCE' ? (
+              <><RotateCcw className="h-3.5 w-3.5" /> Retry Investigation</>
+            ) : (
+              <><BrainCircuit className="h-3.5 w-3.5" /> Investigate with AI Agents</>
+            )}
           </button>
+          {incident.status !== 'resolved' && (
+            <button onClick={handleAiRecover} disabled={busy} className="flex items-center gap-1.5 rounded bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50">
+              <Wrench className="h-3.5 w-3.5" /> {busy ? 'Recovering...' : 'Recover with AI'}
+            </button>
+          )}
           <button onClick={() => handleVerify(lastExecuted?.id)} disabled={busy} className="flex items-center gap-1.5 rounded bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50">
             <CheckCircle2 className="h-3.5 w-3.5" /> Verify Recovery
           </button>
+          <button onClick={handleEscalate} disabled={busy} className="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-300 hover:bg-amber-500/20">
+            Escalate
+          </button>
           <button onClick={handleGenerateReport} disabled={busy} className="flex items-center gap-1.5 rounded border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700">
-            <FileText className="h-3.5 w-3.5" /> Generate Report
+            <FileText className="h-3.5 w-3.5" /> Refresh Report
           </button>
         </div>
       </div>
 
-      {feedback && (
-        <div className="rounded border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">{feedback}</div>
+      {error && <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">{error}</div>}
+      {feedback && <div className="rounded border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">{feedback}</div>}
+      {inv?.status === 'FAILED' && inv.error_message && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+          <span>Investigation failed: {inv.error_message}</span>
+          <button onClick={runInvestigate} disabled={busy} className="rounded bg-rose-600 px-2.5 py-1 text-white hover:bg-rose-500">
+            Retry Investigation
+          </button>
+        </div>
       )}
 
       {/* Hypotheses & Evidence */}
       <div className="panel-card space-y-3">
-        <h2 className="text-sm font-semibold text-white">Root-Cause Hypotheses & Evidence</h2>
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-white">Root-Cause Hypotheses & Evidence</h2>
+          {inv?.provider_used && <span className="text-[11px] text-slate-400">Provider: {inv.provider_used} ({inv.model_used})</span>}
+        </div>
         {detail.hypotheses.length === 0 ? (
-          <p className="text-xs text-slate-400">No root-cause hypothesis recorded yet (or investigation abstained due to insufficient evidence).</p>
+          <p className="text-xs text-slate-400">
+            {inv?.status === 'INSUFFICIENT_EVIDENCE'
+              ? 'Insufficient evidence to determine the root cause.'
+              : 'No root-cause hypothesis recorded yet.'}
+          </p>
         ) : (
           detail.hypotheses.map((h) => (
-            <div key={h.id} className="rounded border border-slate-800 bg-slate-950/70 p-3 space-y-2">
+            <div key={h.id} className="space-y-2 rounded border border-slate-800 bg-slate-950/70 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-sm font-medium text-white">#{h.rank}: {h.hypothesis}</span>
                 <div className="flex gap-1.5">
@@ -177,26 +283,45 @@ export function IncidentDetailPage() {
         )}
       </div>
 
-      {/* Human-in-the-loop Recovery Approval & Execution */}
+      {/* Specialist Agent Findings */}
+      {detail.agent_findings.length > 0 && (
+        <div className="panel-card space-y-2">
+          <h2 className="text-sm font-semibold text-white">Specialist Agent Findings</h2>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {detail.agent_findings.map((af) => (
+              <div key={af.id} className="rounded border border-slate-800 bg-slate-950/60 p-2.5 text-xs space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="font-mono font-semibold text-sky-300">{af.agent_name}</span>
+                  <StatusBadge label={af.provider_used || 'deterministic'} />
+                </div>
+                <p className="text-slate-300">{af.summary}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* 3-Level Risk Remediation & Human Approval */}
       <div className="panel-card space-y-3">
-        <h2 className="text-sm font-semibold text-white">Controlled Recovery & Human Approval</h2>
+        <h2 className="text-sm font-semibold text-white">Controlled Recovery & 3-Level Risk Policy</h2>
         {detail.recoveries.length === 0 ? (
-          <p className="text-xs text-slate-400">No recovery actions proposed yet. Run AI Investigation or propose an allowlisted action in Recovery Center.</p>
+          <p className="text-xs text-slate-400">No recovery actions proposed yet.</p>
         ) : (
           <div className="space-y-2">
             {detail.recoveries.map((rec) => (
               <div key={rec.id} className="flex flex-wrap items-center justify-between gap-3 rounded border border-slate-800 bg-slate-950/70 p-3">
                 <div className="space-y-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-mono text-xs font-semibold text-white">{rec.action_key}</span>
                     <StatusBadge label={`target: ${rec.target_service}`} />
-                    <StatusBadge label={`risk: ${rec.risk_level}`} />
+                    <StatusBadge label={`Level ${rec.risk_tier || 2} (${rec.risk_level})`} />
                     <StatusBadge label={rec.status} />
                   </div>
                   <p className="text-xs text-slate-400">{rec.rationale}</p>
+                  {rec.policy_decision && <div className="text-[11px] text-slate-500">Policy: {rec.policy_decision}</div>}
                   {rec.error_message && <p className="text-xs text-rose-400">{rec.error_message}</p>}
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   {rec.status === 'pending_approval' && (
                     <>
                       <button onClick={() => handleApprove(rec.id)} disabled={busy} className="flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-xs text-white hover:bg-emerald-500">
@@ -222,17 +347,21 @@ export function IncidentDetailPage() {
       {/* Verification Results & Timeline */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <div className="panel-card space-y-2">
-          <h2 className="text-sm font-semibold text-white">Verification History</h2>
+          <h2 className="text-sm font-semibold text-white">Independent Verification History</h2>
           {detail.verifications.length === 0 ? (
-            <p className="text-xs text-slate-400">Verification not executed yet.</p>
+            <p className="text-xs text-slate-400">Verification status: {incident.verification_status}. Click Verify Recovery after execution.</p>
           ) : (
             detail.verifications.map((v) => (
-              <div key={v.id} className="rounded border border-slate-800 bg-slate-950/60 p-2.5 text-xs">
+              <div key={v.id} className="space-y-1 rounded border border-slate-800 bg-slate-950/60 p-2.5 text-xs">
                 <div className="flex items-center justify-between">
-                  <StatusBadge label={v.outcome} />
+                  <div className="flex gap-1.5">
+                    <StatusBadge label={v.status || v.outcome} />
+                    <StatusBadge label={v.outcome} />
+                  </div>
                   <span className="text-[11px] text-slate-400">{new Date(v.verified_at).toLocaleString()}</span>
                 </div>
-                <p className="mt-1 text-slate-300">{v.summary}</p>
+                <p className="text-slate-300">{v.summary}</p>
+                {v.next_recommendation && <p className="text-amber-300">Next step: {v.next_recommendation}</p>}
               </div>
             ))
           )}

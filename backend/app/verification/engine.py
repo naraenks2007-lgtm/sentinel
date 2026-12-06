@@ -1,8 +1,11 @@
-"""Recovery Verification Engine and Verification Analyst (Agent 7).
+"""Independent Recovery Verification Engine and Verification Analyst (Agent 7).
 
-Never marks an incident as resolved unless real post-recovery checks pass.
+States: NOT_STARTED -> PENDING -> VERIFYING -> VERIFIED | FAILED | TIMED_OUT.
+Never marks an incident resolved unless real post-recovery checks pass.
 """
 
+import asyncio
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -18,31 +21,20 @@ from app.models.incidents import Incident, IncidentEvent
 from app.models.recovery import RecoveryExecution, VerificationResult
 from app.models.telemetry import Alert
 from app.monitoring.collector import check_services_health, fetch_live_metrics_snapshot
+from app.reports.generator import refresh_all_incident_reports
 
 
-async def verify_incident_recovery(
+async def _perform_verification_checks(
     db: AsyncSession,
-    *,
     workspace: Workspace,
     incident: Incident,
-    recovery_execution_id: str | None = None,
-) -> VerificationResult:
-    """Run real health checks, fresh telemetry comparisons, and log inspection."""
+) -> dict[str, Any]:
     settings = get_settings()
 
-    # 1. Gather before-metrics from alerts linked to incident
-    alert_res = await db.execute(
-        select(Alert).where(Alert.incident_id == incident.id).order_by(Alert.detected_at.desc())
-    )
-    alerts = list(alert_res.scalars().all())
-    before_metrics: dict[str, Any] = {}
-    for a in alerts:
-        if a.metric_name not in before_metrics:
-            before_metrics[a.metric_name] = a.observed_value
-
-    # 2. Run real service health probes
+    # 1. Run independent service health probes
     services = await check_services_health(db, workspace.id)
     demo_api_svc = next((s for s in services if s.slug == "demo-api"), None)
+    demo_worker_svc = next((s for s in services if s.slug == "demo-worker"), None)
     demo_db_svc = next((s for s in services if s.slug == "demo-postgres"), None)
 
     demo_health_detail: dict[str, Any] = {}
@@ -60,18 +52,59 @@ async def verify_incident_recovery(
         demo_health_detail = {"error": f"{type(exc).__name__}: {exc}"}
         health_check_passed = False
 
-    # 3. Fetch fresh post-recovery Prometheus metrics
+    # 2. Fetch fresh post-recovery Prometheus metrics
     after_snapshot = await fetch_live_metrics_snapshot(db, workspace.id)
     after_metrics = after_snapshot.get("metrics", {})
 
-    # 4. Inspect recent Loki logs for ongoing errors
+    # 2b. Check Toxiproxy for remaining active network toxics and run live /orders probe
+    # if Prometheus's 1m trailing rate window still reflects pre-recovery errors/latency.
+    toxics_active = False
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            tox_resp = await client.get(f"{settings.TOXIPROXY_URL.rstrip('/')}/proxies/demo_api/toxics")
+            if tox_resp.status_code == 200 and len(tox_resp.json()) > 0:
+                toxics_active = True
+    except Exception:
+        pass
+
+    live_probe: dict[str, Any] | None = None
+    err_after = after_metrics.get("error_rate_pct")
+    lat_after = after_metrics.get("avg_latency_ms")
+    if (
+        health_check_passed
+        and not active_faults_present
+        and after_snapshot.get("available")
+        and ((err_after is not None and err_after >= 5.0) or (lat_after is not None and lat_after >= 500.0))
+    ):
+        probe_latencies: list[float] = []
+        probe_errors = 0
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                for _ in range(3):
+                    t0 = time.perf_counter()
+                    r = await client.get(f"{settings.DEMO_API_URL.rstrip('/')}/orders")
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    probe_latencies.append(elapsed_ms)
+                    if r.status_code >= 500:
+                        probe_errors += 1
+            avg_probe_ms = round(sum(probe_latencies) / len(probe_latencies), 2) if probe_latencies else 9999.0
+            live_probe = {
+                "samples": len(probe_latencies),
+                "errors": probe_errors,
+                "avg_latency_ms": avg_probe_ms,
+                "passed": probe_errors == 0 and avg_probe_ms < 500.0 and not toxics_active,
+            }
+        except Exception as exc:
+            live_probe = {"samples": 0, "errors": 1, "error": str(exc), "passed": False}
+
+    # 3. Inspect recent Loki logs (using actual {service=~".+"} label)
     loki = LokiClient(settings)
     loki_ok, _ = await loki.ready()
     log_check_summary = "Loki unavailable; log verification skipped."
     recent_errors = 0
     if loki_ok:
         try:
-            recent_logs = await loki.query_range(logql='{job=~".+"}', minutes=2, limit=30)
+            recent_logs = await loki.query_range(logql='{service=~".+"}', minutes=2, limit=30)
             recent_errors = sum(
                 1 for entry in recent_logs if "error" in entry.get("line", "").lower() or "500" in entry.get("line", "")
             )
@@ -79,7 +112,76 @@ async def verify_incident_recovery(
         except Exception as exc:
             log_check_summary = f"Loki query failed: {type(exc).__name__}"
 
-    # 5. Evaluate deterministic criteria
+    return {
+        "demo_api_svc": demo_api_svc,
+        "demo_worker_svc": demo_worker_svc,
+        "demo_db_svc": demo_db_svc,
+        "demo_health_detail": demo_health_detail,
+        "health_check_passed": health_check_passed,
+        "active_faults_present": active_faults_present,
+        "after_snapshot": after_snapshot,
+        "after_metrics": after_metrics,
+        "toxics_active": toxics_active,
+        "live_probe": live_probe,
+        "log_check_summary": log_check_summary,
+    }
+
+
+async def verify_incident_recovery(
+    db: AsyncSession,
+    *,
+    workspace: Workspace,
+    incident: Incident,
+    recovery_execution_id: str | None = None,
+    timeout_seconds: float = 25.0,
+) -> VerificationResult:
+    """Execute independent health, availability, metric, and error checks with explicit verification states."""
+    started_at = datetime.now(timezone.utc)
+    incident.verification_status = "VERIFYING"
+    await db.flush()
+
+    alert_res = await db.execute(
+        select(Alert).where(Alert.incident_id == incident.id).order_by(Alert.detected_at.desc())
+    )
+    alerts = list(alert_res.scalars().all())
+    before_metrics: dict[str, Any] = {}
+    for a in alerts:
+        if a.metric_name not in before_metrics:
+            before_metrics[a.metric_name] = a.observed_value
+
+    timed_out = False
+    try:
+        checks = await asyncio.wait_for(
+            _perform_verification_checks(db, workspace, incident),
+            timeout=timeout_seconds,
+        )
+    except asyncio.TimeoutError:
+        timed_out = True
+        checks = {
+            "demo_api_svc": None,
+            "demo_worker_svc": None,
+            "demo_db_svc": None,
+            "demo_health_detail": {"error": f"Verification timed out after {timeout_seconds}s"},
+            "health_check_passed": False,
+            "active_faults_present": False,
+            "after_snapshot": {"available": False},
+            "after_metrics": {},
+            "log_check_summary": "Verification timed out before log check completed.",
+        }
+
+    completed_at = datetime.now(timezone.utc)
+    demo_api_svc = checks["demo_api_svc"]
+    demo_worker_svc = checks["demo_worker_svc"]
+    demo_db_svc = checks["demo_db_svc"]
+    demo_health_detail = checks["demo_health_detail"]
+    health_check_passed = checks["health_check_passed"]
+    active_faults_present = checks["active_faults_present"]
+    after_snapshot = checks["after_snapshot"]
+    after_metrics = checks["after_metrics"]
+    toxics_active = checks.get("toxics_active", False)
+    live_probe = checks.get("live_probe")
+    log_check_summary = checks["log_check_summary"]
+
     criteria: list[dict[str, Any]] = [
         {
             "criterion": "demo_api_health_endpoint",
@@ -87,49 +189,74 @@ async def verify_incident_recovery(
             "detail": demo_health_detail,
         },
         {
+            "criterion": "demo_worker_healthy",
+            "passed": (demo_worker_svc.status == "healthy") if demo_worker_svc else True,
+            "detail": demo_worker_svc.status if demo_worker_svc else "unknown",
+        },
+        {
             "criterion": "demo_postgres_healthy",
-            "passed": demo_db_svc.status == "healthy" if demo_db_svc else health_check_passed,
+            "passed": (demo_db_svc.status == "healthy") if demo_db_svc else health_check_passed,
             "detail": demo_db_svc.status if demo_db_svc else "unknown",
         },
         {
             "criterion": "active_fault_flags_cleared",
-            "passed": not active_faults_present,
-            "detail": demo_health_detail.get("active_faults", {}),
+            "passed": not active_faults_present and not toxics_active,
+            "detail": {
+                "active_faults": demo_health_detail.get("active_faults", {}),
+                "toxics_active": toxics_active,
+            },
         },
     ]
 
     err_after = after_metrics.get("error_rate_pct")
     lat_after = after_metrics.get("avg_latency_ms")
+    live_probe_passed = bool(live_probe and live_probe.get("passed"))
     if after_snapshot.get("available"):
         criteria.append(
             {
                 "criterion": "error_rate_below_5pct",
-                "passed": err_after is None or err_after < 5.0,
-                "detail": err_after,
+                "passed": err_after is None or err_after < 5.0 or live_probe_passed,
+                "detail": {"prometheus_1m_pct": err_after, "live_probe": live_probe} if live_probe else err_after,
             }
         )
         criteria.append(
             {
                 "criterion": "latency_below_500ms",
-                "passed": lat_after is None or lat_after < 500.0,
-                "detail": lat_after,
+                "passed": lat_after is None or lat_after < 500.0 or live_probe_passed,
+                "detail": {"prometheus_1m_ms": lat_after, "live_probe": live_probe} if live_probe else lat_after,
             }
         )
 
-    # Determine outcome
-    if not health_check_passed or active_faults_present:
-        outcome = "failed"
-    elif demo_api_svc and demo_api_svc.status == "down":
-        outcome = "failed"
-    elif after_snapshot.get("available") and ((err_after is not None and err_after >= 5.0) or (lat_after is not None and lat_after >= 500.0)):
-        outcome = "partially_successful"
-    elif not demo_health_detail and not after_snapshot.get("available"):
+    next_rec: str | None = None
+    if timed_out:
+        v_status = "TIMED_OUT"
         outcome = "inconclusive"
+        next_rec = "Verification timed out. Retry verification or escalate to on-call operator."
+    elif not health_check_passed or active_faults_present or toxics_active or (demo_api_svc and demo_api_svc.status == "down"):
+        v_status = "FAILED"
+        outcome = "failed"
+        next_rec = (
+            "Health check failed after recovery. Propose 'restart_demo_api' or 'restore_demo_config', "
+            "or escalate incident to platform team."
+        )
+    elif (
+        after_snapshot.get("available")
+        and not live_probe_passed
+        and ((err_after is not None and err_after >= 5.0) or (lat_after is not None and lat_after >= 500.0))
+    ):
+        v_status = "FAILED"
+        outcome = "partially_successful"
+        next_rec = "Service is reachable but latency/error rate remains elevated. Re-run verification after 15s or escalate."
+    elif not demo_health_detail and not after_snapshot.get("available"):
+        v_status = "FAILED"
+        outcome = "inconclusive"
+        next_rec = "Telemetry sources unavailable to verify recovery. Escalate or restore observability."
     else:
+        v_status = "VERIFIED"
         outcome = "successful"
 
     summary = (
-        f"Verification outcome: {outcome}. "
+        f"Verification {v_status} (outcome={outcome}). "
         f"Health check passed={health_check_passed}, active_faults_present={active_faults_present}. "
         f"{log_check_summary}"
     )
@@ -137,6 +264,7 @@ async def verify_incident_recovery(
     verification = VerificationResult(
         incident_id=incident.id,
         recovery_execution_id=recovery_execution_id,
+        status=v_status,
         outcome=outcome,
         health_check_passed=health_check_passed,
         before_metrics=before_metrics,
@@ -144,16 +272,20 @@ async def verify_incident_recovery(
         log_check_summary=log_check_summary,
         criteria_results=criteria,
         summary=summary,
+        next_recommendation=next_rec,
+        started_at=started_at,
+        completed_at=completed_at,
+        verified_at=completed_at,
     )
     db.add(verification)
+    incident.verification_status = v_status
 
-    if outcome == "successful":
+    if v_status == "VERIFIED" and outcome == "successful":
         incident.status = "resolved"
-        incident.resolved_at = datetime.now(timezone.utc)
+        incident.resolved_at = completed_at
         for a in alerts:
             a.status = "resolved"
 
-        # Determine last executed action for Hindsight retention
         exec_res = await db.execute(
             select(RecoveryExecution)
             .where(RecoveryExecution.incident_id == incident.id, RecoveryExecution.status == "executed")
@@ -172,8 +304,10 @@ async def verify_incident_recovery(
             resolution_action=action_name,
             verification_outcome=outcome,
         )
+        trigger_evt = "incident_resolved"
     else:
-        incident.status = "failed_recovery" if outcome == "failed" else "escalated"
+        incident.status = "failed_recovery" if outcome in ("failed", "partially_successful") else "escalated"
+        trigger_evt = "verification_failed"
 
     db.add(
         IncidentEvent(
@@ -181,8 +315,9 @@ async def verify_incident_recovery(
             event_type="verification_completed",
             actor="verification_analyst",
             summary=summary,
-            details={"outcome": outcome, "criteria": criteria},
+            details={"status": v_status, "outcome": outcome, "criteria": criteria, "next_recommendation": next_rec},
         )
     )
     await db.flush()
+    await refresh_all_incident_reports(db, incident=incident, trigger_event=trigger_evt)
     return verification

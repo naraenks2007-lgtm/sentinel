@@ -1,0 +1,56 @@
+# Production / Cloud Docker Compose overlay
+# Usage: docker compose -f docker-compose.yml -f docker-compose.cloud.yml up -d --build
+services:
+  postgres:
+    restart: unless-stopped
+
+  demo-postgres:
+    restart: unless-stopped
+
+  demo-worker:
+    restart: unless-stopped
+
+  toxiproxy:
+    restart: unless-stopped
+
+  prometheus:
+    restart: unless-stopped
+
+  alertmanager:
+    restart: unless-stopped
+
+  loki:
+    restart: unless-stopped
+
+  promtail:
+    restart: unless-stopped
+
+  tempo:
+    restart: unless-stopped
+
+  otel-collector:
+    restart: unless-stopped
+
+  grafana:
+    restart: unless-stopped
+
+  sentinel-backend:
+    restart: unless-stopped
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      SECRET_KEY: ${SECRET_KEY:?Set a strong SECRET_KEY in .env before cloud deployment}
+      OLLAMA_ENABLED: ${OLLAMA_ENABLED:-false}
+      LLM_PRIMARY_PROVIDER: ${LLM_PRIMARY_PROVIDER:-groq}
+      AUTO_HEAL_ON_INCIDENT: ${AUTO_HEAL_ON_INCIDENT:-true}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost}
+      CORS_ORIGIN_REGEX: ${CORS_ORIGIN_REGEX:-}
+
+  sentinel-frontend:
+    restart: unless-stopped
+    build:
+      context: ./frontend
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}
+    ports:
+      - "${PUBLIC_HTTP_PORT:-80}:80"

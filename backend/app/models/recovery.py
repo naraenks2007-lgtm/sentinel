@@ -29,8 +29,10 @@ class RemediationAction(Base, TimestampMixin):
     description: Mapped[str] = mapped_column(Text, nullable=False)
     allowed_target: Mapped[str] = mapped_column(String(80), nullable=False)
     risk_level: Mapped[str] = mapped_column(String(24), default="low", nullable=False)
+    risk_tier: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     required_role: Mapped[str] = mapped_column(String(32), default="operator", nullable=False)
     requires_approval: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    auto_approve_policy: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     timeout_seconds: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
     preconditions: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     rollback_notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
@@ -58,6 +60,9 @@ class RecoveryExecution(Base, TimestampMixin):
     rationale: Mapped[str] = mapped_column(Text, default="", nullable=False)
     expected_impact: Mapped[str] = mapped_column(Text, default="", nullable=False)
     risk_level: Mapped[str] = mapped_column(String(24), default="low", nullable=False)
+    risk_tier: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
+    supporting_evidence: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    policy_decision: Mapped[str] = mapped_column(String(64), default="requires_human_approval", nullable=False)
     status: Mapped[str] = mapped_column(
         String(32), default="pending_approval", nullable=False, index=True
     )  # pending_approval | approved | rejected | running | executed | failed | cancelled
@@ -97,6 +102,9 @@ class VerificationResult(Base):
     recovery_execution_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("recovery_executions.id", ondelete="SET NULL"), nullable=True
     )
+    status: Mapped[str] = mapped_column(
+        String(32), default="VERIFIED", nullable=False
+    )  # NOT_STARTED | PENDING | VERIFYING | VERIFIED | FAILED | TIMED_OUT
     outcome: Mapped[str] = mapped_column(
         String(32), nullable=False
     )  # successful | partially_successful | failed | inconclusive
@@ -106,4 +114,7 @@ class VerificationResult(Base):
     log_check_summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
     criteria_results: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     summary: Mapped[str] = mapped_column(Text, nullable=False)
+    next_recommendation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     verified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)

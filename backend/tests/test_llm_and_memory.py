@@ -93,3 +93,30 @@ async def test_hindsight_retain_recall_and_degradation():
     assert "falling back" in (rec.error or "").lower()
 
     assert "REDACTED" in scrub_sensitive_text("password=my_secret_pw")
+
+
+@respx.mock
+async def test_ollama_qwen3_adapter_strips_think_tags():
+    settings = Settings(
+        OLLAMA_ENABLED=True,
+        OLLAMA_BASE_URL="http://localhost:11434",
+        OLLAMA_MODEL="qwen3:8b",
+        LLM_PRIMARY_PROVIDER="ollama",
+    )
+    respx.post("http://localhost:11434/api/chat").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "model": "qwen3:8b",
+                "message": {"content": '<think>reasoning...</think>{"answer": "qwen_ok", "count": 3}'},
+                "prompt_eval_count": 12,
+                "eval_count": 8,
+            },
+        )
+    )
+    gateway = LLMGateway(settings)
+    parsed, res = await gateway.complete_structured([{"role": "user", "content": "hi"}], DummySchema)
+    assert parsed.answer == "qwen_ok"
+    assert parsed.count == 3
+    assert res.provider == "ollama"
+    assert res.model == "qwen3:8b"

@@ -27,12 +27,13 @@ class Settings(BaseSettings):
     )
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 480
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000"
+    CORS_ORIGIN_REGEX: str | None = None
 
     # Database
     DATABASE_URL: str = "postgresql+asyncpg://sentinel:sentinel_dev_password@localhost:5432/sentinel"
     DATABASE_SYNC_URL: str = "postgresql+psycopg://sentinel:sentinel_dev_password@localhost:5432/sentinel"
 
-    # AI / LLM Providers (Ollama is intentionally excluded from this phase)
+    # AI / LLM Providers
     GROQ_API_KEY: str | None = None
     GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
     GROQ_MODEL: str = "llama-3.3-70b-versatile"
@@ -43,7 +44,12 @@ class Settings(BaseSettings):
     OPENROUTER_SITE_URL: str = "http://localhost:5173"
     OPENROUTER_APP_NAME: str = "Project Sentinel"
 
-    LLM_PRIMARY_PROVIDER: Literal["groq", "openrouter"] = "groq"
+    OLLAMA_ENABLED: bool = False
+    OLLAMA_BASE_URL: str = "http://localhost:11434"
+    OLLAMA_MODEL: str = "qwen3:8b"
+    OLLAMA_TIMEOUT_SECONDS: float = 60.0
+
+    LLM_PRIMARY_PROVIDER: Literal["groq", "openrouter", "ollama"] = "groq"
     LLM_TIMEOUT_SECONDS: float = 30.0
     LLM_MAX_RETRIES: int = 2
 
@@ -64,15 +70,24 @@ class Settings(BaseSettings):
     # Isolated Demo Environment & Fault Lab
     DEMO_API_URL: str = "http://localhost:8001"
     DEMO_WORKER_URL: str = "http://localhost:8002"
+    DEMO_POSTGRES_HOST: str = "demo-postgres"
+    DEMO_POSTGRES_PORT: int = 5432
     DEMO_CONTROL_TOKEN: str = "sentinel-demo-internal-token"
     TOXIPROXY_URL: str = "http://localhost:8474"
     ENABLE_DOCKER_RECOVERY: bool = False
+    DOCKER_PROXY_URL: str | None = None
     DOCKER_ALLOWED_CONTAINERS: str = "sentinel-demo-api,sentinel-demo-worker"
+
+    # Monitoring & Recovery Policy
+    AUTO_POLLING_ENABLED: bool = True
+    AUTO_POLLING_INTERVAL_SECONDS: int = 15
+    ALLOW_LEVEL2_AUTO_RECOVERY: bool = False
+    AUTO_HEAL_ON_INCIDENT: bool = False
 
     # Storage
     REPORTS_DIR: str = "generated_reports"
 
-    @field_validator("GROQ_API_KEY", "OPENROUTER_API_KEY", "HINDSIGHT_API_KEY", mode="before")
+    @field_validator("GROQ_API_KEY", "OPENROUTER_API_KEY", "HINDSIGHT_API_KEY", "CORS_ORIGIN_REGEX", mode="before")
     @classmethod
     def _empty_str_to_none(cls, value: str | None) -> str | None:
         if isinstance(value, str) and not value.strip():
@@ -101,12 +116,17 @@ class Settings(BaseSettings):
                 "model": self.OPENROUTER_MODEL,
                 "base_url": self.OPENROUTER_BASE_URL,
             },
+            "ollama": {
+                "configured": self.OLLAMA_ENABLED,
+                "model": self.OLLAMA_MODEL,
+                "base_url": self.OLLAMA_BASE_URL,
+            },
             "hindsight": {
                 "configured": bool(self.HINDSIGHT_API_KEY),
                 "base_url": self.HINDSIGHT_BASE_URL,
                 "bank_id": self.HINDSIGHT_BANK_ID,
             },
-            "ollama_enabled": False,
+            "ollama_enabled": self.OLLAMA_ENABLED,
         }
 
 

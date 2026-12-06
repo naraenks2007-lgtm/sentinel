@@ -113,7 +113,7 @@ export function RecoveryPage() {
                   <div className="flex items-center gap-2">
                     <span className="font-mono font-semibold text-white">{ex.action_key}</span>
                     <StatusBadge label={ex.target_service} />
-                    <StatusBadge label={`risk: ${ex.risk_level}`} />
+                    <StatusBadge label={`Level ${ex.risk_tier || 2} (${ex.risk_level})`} />
                     <StatusBadge label={ex.status} />
                   </div>
                   <div className="text-slate-400">{ex.rationale}</div>

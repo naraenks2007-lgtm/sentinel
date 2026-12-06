@@ -1,12 +1,14 @@
 import React from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { vi } from 'vitest';
 import { EmptyState } from '../components/EmptyState';
 import { StatusBadge } from '../components/StatusBadge';
 import { AuthProvider } from '../contexts/AuthContext';
+import { CopilotPage } from '../pages/CopilotPage';
 import { FaultLabPage } from '../pages/FaultLabPage';
 import { LoginPage } from '../pages/LoginPage';
+import { MonitoringPage } from '../pages/MonitoringPage';
 import { RecoveryPage } from '../pages/RecoveryPage';
 
 describe('Project Sentinel Frontend Components & Pages', () => {
@@ -133,6 +135,76 @@ describe('Project Sentinel Frontend Components & Pages', () => {
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /Approve/i })).toBeInTheDocument();
       expect(screen.getByRole('button', { name: /Reject/i })).toBeInTheDocument();
+    });
+  });
+
+  it('supports Copilot conversation delete with confirmation dialog', async () => {
+    let deleted = false;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url.includes('/api/copilot/conversations/') && init?.method === 'DELETE') {
+          deleted = true;
+          return Promise.resolve({ ok: true, json: () => Promise.resolve({ deleted: true }) });
+        }
+        if (url.includes('/api/copilot/conversations')) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve(deleted ? [] : [{ id: 'c1', title: 'Incident Chat 1' }]),
+          });
+        }
+        if (url.includes('/api/memory/status')) {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve({ status: 'success' }) });
+        }
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+      })
+    );
+
+    render(
+      <MemoryRouter>
+        <CopilotPage />
+      </MemoryRouter>
+    );
+    await waitFor(() => {
+      expect(screen.getByText('Incident Chat 1')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByLabelText('Delete Incident Chat 1'));
+    expect(screen.getByText('Delete Conversation?')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Delete/i }));
+    await waitFor(() => {
+      expect(screen.getByText('No conversations yet')).toBeInTheDocument();
+    });
+  });
+
+  it('renders MonitoringPage unavailable state without fabricated metrics', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              last_updated: new Date().toISOString(),
+              telemetry_sources: [
+                { id: '1', name: 'Prometheus', source_type: 'prometheus', endpoint_url: 'http://prometheus:9090', status: 'unavailable', last_error: 'timeout' },
+              ],
+              services: [{ id: 's1', slug: 'demo-api', name: 'Demo API', status: 'down', last_checked_at: null }],
+              live_metrics: { available: false, source: 'prometheus', provenance: 'real', error: 'Prometheus unreachable', metrics: {} },
+              firing_alerts: [],
+              logs: { available: false, error: 'Loki down', logs: [] },
+              traces: { available: false, source: 'otel', traces: [] },
+            }),
+        })
+      )
+    );
+
+    render(
+      <MemoryRouter>
+        <MonitoringPage />
+      </MemoryRouter>
+    );
+    await waitFor(() => {
+      expect(screen.getByText('Monitoring Unavailable')).toBeInTheDocument();
     });
   });
 });

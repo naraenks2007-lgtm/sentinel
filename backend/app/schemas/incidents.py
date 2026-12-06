@@ -52,6 +52,10 @@ class IncidentResponse(BaseModel):
     first_observed_at: datetime
     resolved_at: datetime | None
     root_cause_summary: str | None
+    acknowledged: bool = False
+    acknowledged_by: str | None = None
+    acknowledged_at: datetime | None = None
+    verification_status: str = "NOT_STARTED"
     created_at: datetime
     updated_at: datetime
 

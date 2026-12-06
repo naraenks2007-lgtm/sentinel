@@ -7,6 +7,7 @@ interface SettingsStatus {
   workspace: { id: string; slug: string; name: string; environment: string; hindsight_bank_id: string };
   providers: {
     ollama_enabled: boolean;
+    ollama?: { configured: boolean; available?: boolean; model: string; detail?: string };
     groq: { configured: boolean; available?: boolean; model: string; detail?: string };
     openrouter: { configured: boolean; available?: boolean; model: string; detail?: string };
   };
@@ -54,7 +55,13 @@ export function SettingsPage() {
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         <div className="panel-card space-y-2 text-xs">
-          <h2 className="text-sm font-semibold text-white">LLM Providers (Groq + OpenRouter Fallback)</h2>
+          <h2 className="text-sm font-semibold text-white">LLM Providers (Ollama + Groq + OpenRouter)</h2>
+          {data.providers.ollama && (
+            <div className="flex items-center justify-between rounded bg-slate-950/60 p-2">
+              <span>Ollama ({data.providers.ollama.model})</span>
+              <StatusBadge label={data.providers.ollama.configured ? (data.providers.ollama.available === false ? 'unavailable' : 'configured') : 'unconfigured'} />
+            </div>
+          )}
           <div className="flex items-center justify-between rounded bg-slate-950/60 p-2">
             <span>Groq ({data.providers.groq.model})</span>
             <StatusBadge label={data.providers.groq.configured ? (data.providers.groq.available === false ? 'unavailable' : 'configured') : 'unconfigured'} />
@@ -63,7 +70,7 @@ export function SettingsPage() {
             <span>OpenRouter ({data.providers.openrouter.model})</span>
             <StatusBadge label={data.providers.openrouter.configured ? (data.providers.openrouter.available === false ? 'unavailable' : 'configured') : 'unconfigured'} />
           </div>
-          <div className="text-[11px] text-slate-400">Ollama dependency enabled: <span className="font-mono">{String(data.providers.ollama_enabled)}</span></div>
+          <div className="text-[11px] text-slate-400">Local Ollama enabled: <span className="font-mono">{String(data.providers.ollama_enabled)}</span></div>
         </div>
 
         <div className="panel-card space-y-2 text-xs">

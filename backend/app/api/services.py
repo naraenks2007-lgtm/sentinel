@@ -109,7 +109,7 @@ async def get_live_telemetry(
 
 @router.get("/api/telemetry/logs")
 async def query_logs(
-    logql: str = Query(default='{job=~".+"}'),
+    logql: str = Query(default='{service=~".+"}'),
     minutes: int = Query(default=30, ge=1, le=240),
     limit: int = Query(default=60, ge=1, le=200),
     _workspace: Workspace = Depends(get_active_workspace),
@@ -123,6 +123,67 @@ async def query_logs(
         return {"available": True, "source": "loki", "logs": logs}
     except Exception as exc:
         return {"available": False, "source": "loki", "error": str(exc), "logs": []}
+
+
+@router.get("/api/monitoring/overview")
+async def get_monitoring_overview(
+    logql: str = Query(default='{service=~".+"}'),
+    workspace: Workspace = Depends(get_active_workspace),
+    db: AsyncSession = Depends(get_db),
+):
+    """Unified live monitoring snapshot with fresh probes, Prometheus KPIs, targets, alerts, logs, and traces."""
+    from datetime import datetime, timezone
+    from sqlalchemy import desc
+    from app.models.telemetry import Alert
+
+    sources = await refresh_telemetry_sources_status(db, workspace.id)
+    services = await check_services_health(db, workspace.id)
+    live_metrics = await fetch_live_metrics_snapshot(db, workspace.id)
+
+    loki = LokiClient()
+    loki_ok, loki_err = await loki.ready()
+    logs_payload: dict[str, Any]
+    if not loki_ok:
+        logs_payload = {"available": False, "source": "loki", "error": loki_err, "logs": []}
+    else:
+        try:
+            logs_list = await loki.query_range(logql=logql, minutes=30, limit=50)
+            logs_payload = {"available": True, "source": "loki", "logs": logs_list}
+        except Exception as exc:
+            logs_payload = {"available": False, "source": "loki", "error": str(exc), "logs": []}
+
+    traces_payload = await TempoTraceClient().search_traces(limit=30)
+
+    firing_alerts = (
+        await db.execute(
+            select(Alert)
+            .where(Alert.workspace_id == workspace.id, Alert.status == "firing")
+            .order_by(desc(Alert.detected_at))
+            .limit(20)
+        )
+    ).scalars().all()
+
+    return {
+        "last_updated": datetime.now(timezone.utc).isoformat(),
+        "telemetry_sources": [TelemetrySourceResponse.model_validate(s) for s in sources],
+        "services": [ServiceResponse.model_validate(s) for s in services],
+        "live_metrics": live_metrics,
+        "firing_alerts": [
+            {
+                "id": a.id,
+                "incident_id": a.incident_id,
+                "metric_name": a.metric_name,
+                "observed_value": a.observed_value,
+                "severity": a.severity,
+                "acknowledged": a.acknowledged,
+                "message": a.message,
+                "detected_at": a.detected_at.isoformat(),
+            }
+            for a in firing_alerts
+        ],
+        "logs": logs_payload,
+        "traces": traces_payload,
+    }
 
 
 @router.get("/api/telemetry/traces")

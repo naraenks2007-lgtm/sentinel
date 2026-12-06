@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { RefreshCw, ScanSearch } from 'lucide-react';
+import { RefreshCw, ScanSearch, Wrench } from 'lucide-react';
 import {
   CartesianGrid,
   Line,
@@ -48,6 +48,8 @@ export function DashboardPage() {
   const [activity, setActivity] = useState<ActivityData | null>(null);
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
+  const [recoveringId, setRecoveringId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   async function load(refreshHealth = false) {
@@ -79,6 +81,25 @@ export function DashboardPage() {
       await load(true);
     } finally {
       setScanning(false);
+    }
+  }
+
+  async function handleRecoverIncident(incId: string, code: string) {
+    setRecoveringId(incId);
+    setFeedback(null);
+    try {
+      const res = await apiFetch<{
+        recovery?: { action_key: string; status: string } | null;
+        verification?: { status: string; outcome: string } | null;
+      }>(`/api/incidents/${incId}/recover`, { method: 'POST' });
+      const act = res.recovery ? `${res.recovery.action_key} (${res.recovery.status})` : 'checked';
+      const ver = res.verification ? `Verification: ${res.verification.status}` : '';
+      setFeedback(`${code}: ${act}. ${ver}`.trim());
+      await load(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to recover ${code}`);
+    } finally {
+      setRecoveringId(null);
     }
   }
 
@@ -116,6 +137,9 @@ export function DashboardPage() {
       </div>
 
       {/* Top KPI Cards */}
+      {feedback && (
+        <div className="rounded border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">{feedback}</div>
+      )}
       <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
         <div className="panel-card">
           <div className="text-xs text-slate-400">Overall System Health</div>
@@ -189,15 +213,15 @@ export function DashboardPage() {
             </span>
           </div>
           {series && series.available && series.series.length > 0 ? (
-            <div className="h-56">
-              <ResponsiveContainer width="100%" height="100%">
+            <div className="h-56 w-full">
+              <ResponsiveContainer width="100%" height={224}>
                 <LineChart data={series.series}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                   <XAxis dataKey="timestamp" tick={{ fontSize: 10, fill: '#94a3b8' }} />
                   <YAxis tick={{ fontSize: 10, fill: '#94a3b8' }} />
                   <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', fontSize: 12 }} />
-                  <Line type="monotone" dataKey="request_volume" name="Req/s" stroke="#38bdf8" dot={false} />
-                  <Line type="monotone" dataKey="error_rate" name="Error %" stroke="#fb7185" dot={false} />
+                  <Line type="monotone" dataKey="request_volume" name="Req/s" stroke="#38bdf8" dot={false} connectNulls />
+                  <Line type="monotone" dataKey="error_rate" name="Error %" stroke="#fb7185" dot={false} connectNulls />
                 </LineChart>
               </ResponsiveContainer>
             </div>
@@ -217,16 +241,16 @@ export function DashboardPage() {
             </span>
           </div>
           {series && series.available && series.series.length > 0 ? (
-            <div className="h-56">
-              <ResponsiveContainer width="100%" height="100%">
+            <div className="h-56 w-full">
+              <ResponsiveContainer width="100%" height={224}>
                 <LineChart data={series.series}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                   <XAxis dataKey="timestamp" tick={{ fontSize: 10, fill: '#94a3b8' }} />
                   <YAxis tick={{ fontSize: 10, fill: '#94a3b8' }} />
                   <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', fontSize: 12 }} />
-                  <Line type="monotone" dataKey="latency_ms" name="Latency (ms)" stroke="#f59e0b" dot={false} />
-                  <Line type="monotone" dataKey="cpu_pct" name="CPU %" stroke="#34d399" dot={false} />
-                  <Line type="monotone" dataKey="memory_pct" name="Memory %" stroke="#a78bfa" dot={false} />
+                  <Line type="monotone" dataKey="latency_ms" name="Latency (ms)" stroke="#f59e0b" dot={false} connectNulls />
+                  <Line type="monotone" dataKey="cpu_pct" name="CPU %" stroke="#34d399" dot={false} connectNulls />
+                  <Line type="monotone" dataKey="memory_pct" name="Memory %" stroke="#a78bfa" dot={false} connectNulls />
                 </LineChart>
               </ResponsiveContainer>
             </div>
@@ -254,6 +278,15 @@ export function DashboardPage() {
                   <div className="flex items-center gap-1.5">
                     <StatusBadge label={inc.severity} />
                     <StatusBadge label={inc.status} />
+                    {inc.status !== 'resolved' && (
+                      <button
+                        onClick={() => handleRecoverIncident(inc.id, inc.incident_code)}
+                        disabled={recoveringId === inc.id}
+                        className="inline-flex items-center gap-1 rounded bg-amber-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                      >
+                        <Wrench className="h-3 w-3" /> {recoveringId === inc.id ? 'Recovering...' : 'Recover'}
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}

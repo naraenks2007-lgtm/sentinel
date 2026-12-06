@@ -102,7 +102,7 @@ class LokiClient:
 
     async def query_range(
         self,
-        logql: str = '{job=~".+"}',
+        logql: str = '{service=~".+"}',
         *,
         minutes: int = 30,
         limit: int = 100,

@@ -10,7 +10,7 @@ from app.api.deps import get_active_workspace
 from app.core.security import require_role
 from app.database.session import get_db
 from app.investigation.dependency_graph import backtrack_incident_dependencies
-from app.investigation.orchestrator import run_multi_agent_investigation
+from app.investigation.orchestrator import ai_recover_incident, run_multi_agent_investigation
 from app.models.core import User, Workspace
 from app.models.incidents import (
     AgentFinding,
@@ -122,9 +122,34 @@ async def get_incident_detail(
     evidence = list((await db.execute(select(EvidenceReference).where(EvidenceReference.incident_id == incident.id))).scalars().all())
     recoveries = list((await db.execute(select(RecoveryExecution).where(RecoveryExecution.incident_id == incident.id).order_by(desc(RecoveryExecution.created_at)))).scalars().all())
     verifications = list((await db.execute(select(VerificationResult).where(VerificationResult.incident_id == incident.id).order_by(desc(VerificationResult.verified_at)))).scalars().all())
+    latest_session = (
+        await db.execute(
+            select(InvestigationSession)
+            .where(InvestigationSession.incident_id == incident.id)
+            .order_by(desc(InvestigationSession.created_at))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
 
     return {
         "incident": IncidentResponse.model_validate(incident),
+        "latest_investigation": (
+            {
+                "id": latest_session.id,
+                "status": latest_session.status,
+                "abstained": latest_session.abstained,
+                "provider_used": latest_session.provider_used,
+                "model_used": latest_session.model_used,
+                "error_message": latest_session.error_message,
+                "missing_evidence": latest_session.missing_evidence,
+                "coordinator_summary": latest_session.coordinator_summary,
+                "duration_ms": latest_session.duration_ms,
+                "started_at": latest_session.started_at.isoformat() if latest_session.started_at else None,
+                "completed_at": latest_session.completed_at.isoformat() if latest_session.completed_at else None,
+            }
+            if latest_session
+            else None
+        ),
         "alerts": [
             {
                 "id": a.id,
@@ -137,6 +162,8 @@ async def get_incident_detail(
                 "source": a.source,
                 "provenance": a.provenance,
                 "status": a.status,
+                "acknowledged": a.acknowledged,
+                "acknowledged_by": a.acknowledged_by,
                 "message": a.message,
                 "detected_at": a.detected_at.isoformat(),
             }
@@ -190,9 +217,11 @@ async def get_incident_detail(
                 "action_key": r.action_key,
                 "target_service": r.target_service,
                 "risk_level": r.risk_level,
+                "risk_tier": r.risk_tier,
+                "policy_decision": r.policy_decision,
+                "supporting_evidence": r.supporting_evidence,
                 "status": r.status,
                 "rationale": r.rationale,
-                "expected_impact": r.expected_impact,
                 "error_message": r.error_message,
                 "created_at": r.created_at.isoformat(),
             }
@@ -284,6 +313,23 @@ async def investigate_incident(
     if not incident:
         raise HTTPException(status_code=404, detail="Incident not found")
     return await run_multi_agent_investigation(db, workspace, incident, triggered_by=user.email)
+
+
+@router.post("/{incident_id}/recover")
+async def recover_incident_with_ai(
+    incident_id: str,
+    workspace: Workspace = Depends(get_active_workspace),
+    user: User = Depends(require_role("operator")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Run AI diagnosis, execute allowlisted recovery, and verify service health in one action."""
+    res = await db.execute(
+        select(Incident).where(Incident.id == incident_id, Incident.workspace_id == workspace.id)
+    )
+    incident = res.scalar_one_or_none()
+    if not incident:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    return await ai_recover_incident(db, workspace=workspace, incident=incident, user=user, auto_triggered=False)
 
 
 @router.get("/{incident_id}/findings")
@@ -401,3 +447,94 @@ async def list_verifications(
         .order_by(desc(VerificationResult.verified_at))
     )
     return [VerificationResultResponse.model_validate(v) for v in res.scalars().all()]
+
+
+@router.post("/{incident_id}/acknowledge", response_model=IncidentResponse)
+async def acknowledge_incident(
+    incident_id: str,
+    workspace: Workspace = Depends(get_active_workspace),
+    user: User = Depends(require_role("operator")),
+    db: AsyncSession = Depends(get_db),
+):
+    inc = (
+        await db.execute(select(Incident).where(Incident.id == incident_id, Incident.workspace_id == workspace.id))
+    ).scalar_one_or_none()
+    if not inc:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    now = datetime.now(timezone.utc)
+    inc.acknowledged = True
+    inc.acknowledged_by = user.email
+    inc.acknowledged_at = now
+    alerts = (await db.execute(select(Alert).where(Alert.incident_id == inc.id))).scalars().all()
+    for a in alerts:
+        a.acknowledged = True
+        a.acknowledged_by = user.email
+        a.acknowledged_at = now
+    db.add(
+        IncidentEvent(
+            incident_id=inc.id,
+            event_type="incident_acknowledged",
+            actor=user.email,
+            summary=f"Incident and firing alerts acknowledged by {user.email}.",
+            details={},
+        )
+    )
+    await db.flush()
+    return IncidentResponse.model_validate(inc)
+
+
+@router.post("/{incident_id}/reopen", response_model=IncidentResponse)
+async def reopen_incident(
+    incident_id: str,
+    workspace: Workspace = Depends(get_active_workspace),
+    user: User = Depends(require_role("operator")),
+    db: AsyncSession = Depends(get_db),
+):
+    inc = (
+        await db.execute(select(Incident).where(Incident.id == incident_id, Incident.workspace_id == workspace.id))
+    ).scalar_one_or_none()
+    if not inc:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    inc.status = "reopened"
+    inc.resolved_at = None
+    inc.verification_status = "NOT_STARTED"
+    db.add(
+        IncidentEvent(
+            incident_id=inc.id,
+            event_type="incident_reopened",
+            actor=user.email,
+            summary=f"Incident reopened by {user.email}.",
+            details={},
+        )
+    )
+    await db.flush()
+    return IncidentResponse.model_validate(inc)
+
+
+@router.post("/{incident_id}/escalate", response_model=IncidentResponse)
+async def escalate_incident(
+    incident_id: str,
+    workspace: Workspace = Depends(get_active_workspace),
+    user: User = Depends(require_role("operator")),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.reports.generator import refresh_all_incident_reports
+
+    inc = (
+        await db.execute(select(Incident).where(Incident.id == incident_id, Incident.workspace_id == workspace.id))
+    ).scalar_one_or_none()
+    if not inc:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    inc.status = "escalated"
+    db.add(
+        IncidentEvent(
+            incident_id=inc.id,
+            event_type="incident_escalated",
+            actor=user.email,
+            summary=f"Incident escalated by {user.email}.",
+            details={},
+        )
+    )
+    await db.flush()
+    await refresh_all_incident_reports(db, incident=inc, trigger_event="incident_escalated", generated_by=user.id)
+    return IncidentResponse.model_validate(inc)

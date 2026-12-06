@@ -1,0 +1,116 @@
+{
+  "generated_at": "2026-12-05T23:11:43.116027+00:00",
+  "incident": {
+    "id": "7e54066f-6b93-4064-b96d-65b3683b2fd9",
+    "incident_code": "INC-001",
+    "title": "Demo API latency spike",
+    "description": "Simulated latency above 1000ms",
+    "severity": "high",
+    "status": "resolved",
+    "verification_status": "VERIFIED",
+    "affected_services": [
+      "demo-api"
+    ],
+    "provenance": "simulated",
+    "detection_source": "manual_operator",
+    "acknowledged": false,
+    "acknowledged_by": null,
+    "first_observed_at": "2026-12-05T23:11:36.477849",
+    "resolved_at": "2026-12-05T23:11:43.049059"
+  },
+  "timeline": [
+    {
+      "timestamp": "2026-12-05T23:11:36.480789",
+      "event_type": "incident_created",
+      "actor": "operator@sentinel.local",
+      "summary": "Incident INC-001 created manually: Demo API latency spike"
+    },
+    {
+      "timestamp": "2026-12-05T23:11:36.503769",
+      "event_type": "recovery_proposed",
+      "actor": "operator@sentinel.local",
+      "summary": "Proposed Level-1 (low) action 'restore_demo_config' on 'demo-api' [auto_approved_level1_demo_allowlist]."
+    },
+    {
+      "timestamp": "2026-12-05T23:11:36.548332",
+      "event_type": "recovery_proposed",
+      "actor": "operator@sentinel.local",
+      "summary": "Proposed Level-3 (high) action 'recycle_demo_db_connections' on 'demo-postgres' [mandatory_human_approval_level3]."
+    },
+    {
+      "timestamp": "2026-12-05T23:11:36.603738",
+      "event_type": "recovery_approved",
+      "actor": "operator@sentinel.local",
+      "summary": "Recovery 'recycle_demo_db_connections' approved by operator@sentinel.local."
+    },
+    {
+      "timestamp": "2026-12-05T23:11:39.541803",
+      "event_type": "recovery_executed",
+      "actor": "operator@sentinel.local",
+      "summary": "Executed recovery 'recycle_demo_db_connections' on 'demo-postgres'. Verification is now PENDING."
+    },
+    {
+      "timestamp": "2026-12-05T23:11:43.056420",
+      "event_type": "verification_completed",
+      "actor": "verification_analyst",
+      "summary": "Verification VERIFIED (outcome=successful). Health check passed=True, active_faults_present=False. Loki unavailable; log verification skipped."
+    }
+  ],
+  "alerts_and_metrics": [],
+  "investigation": {
+    "session_id": null,
+    "status": "NOT_STARTED",
+    "abstained": false,
+    "provider_used": null,
+    "model_used": null,
+    "error_message": null,
+    "missing_evidence": [],
+    "agent_findings": [],
+    "hypotheses": []
+  },
+  "evidence_references": [],
+  "remediation_and_recovery": [
+    {
+      "id": "aa467d3d-a482-4d02-9a48-35c2189c7757",
+      "action_key": "restore_demo_config",
+      "target_service": "demo-api",
+      "risk_level": "low",
+      "risk_tier": 1,
+      "policy_decision": "auto_approved_level1_demo_allowlist",
+      "status": "approved",
+      "rationale": "Reset Demo API latency, error-rate, DB pool, and feature-flag settings to safe defaults.",
+      "error_message": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "20025587-072a-4f4e-9cb4-def62c94b2de",
+      "action_key": "recycle_demo_db_connections",
+      "target_service": "demo-postgres",
+      "risk_level": "high",
+      "risk_tier": 3,
+      "policy_decision": "human_approved",
+      "status": "executed",
+      "rationale": "Reset Demo API database pool and verify Demo PostgreSQL readiness. Requires mandatory human approval.",
+      "error_message": null,
+      "started_at": "2026-12-05T23:11:36.653265",
+      "completed_at": "2026-12-05T23:11:36.841109"
+    }
+  ],
+  "approvals": [
+    {
+      "decision": "approved",
+      "approver_user_id": "c9d82667-a490-4574-8575-e862e243ba04",
+      "comment": "Operator verified Level 3 action",
+      "decided_at": "2026-12-05T23:11:36.605556"
+    }
+  ],
+  "verification": {
+    "status": "VERIFIED",
+    "outcome": "successful",
+    "health_check_passed": true,
+    "summary": "Verification VERIFIED (outcome=successful). Health check passed=True, active_faults_present=False. Loki unavailable; log verification skipped.",
+    "next_recommendation": null,
+    "verified_at": "2026-12-05T23:11:43.049059"
+  }
+}

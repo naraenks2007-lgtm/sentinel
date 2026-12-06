@@ -1,82 +1,56 @@
-# Project Sentinel — Test Results
+# Project Sentinel — Final Test Results (Post-Repair)
 
-**Execution Date:** 2026-12-05  
+**Verification Date:** 2026-12-05  
 **Summary Counts:**
-- **Total Tests Executed:** 41 (24 live integration/system checks + 17 automated mocked unit/API/UI tests)
-- **Passed:** 28 (11 live + 17 automated mocked)
-- **Failed:** 12 (live failures exposing real bugs/gaps)
-- **Blocked:** 1 (Live Groq primary completion — `GROQ_API_KEY` in `.env` rejected with `401 Invalid API Key`)
+- **Total Tests Executed:** 32 (12 live integration/E2E checks + 14 backend `pytest` + 6 frontend `vitest`)
+- **Passed:** 30 (10 live + 14 backend `pytest` + 6 frontend `vitest`)
+- **Failed:** 1 (Immediate `http_5xx_spike` instant check at `t=0.2s` returned `0` anomalies before Prometheus's 5s scrape window elapsed)
+- **Blocked:** 1 (Live Groq primary completion — `.env` `GROQ_API_KEY` returned `401 Invalid API Key`; OpenRouter fallback verified live)
 
 ---
 
-## 1. Phase 2 — Environment & Frontend Results
+## 1. Live End-to-End Scenarios (Docker Compose Stack)
 
-| Test ID | Type | Result | Evidence / Observation |
-| :--- | :--- | :--- | :--- |
-| `T-ENV-01` | Live | **FAIL** | 12/13 containers running; `sentinel-demo-api` was `Exited (0) 25 minutes ago` with no `restart` policy. Started manually via `docker compose start demo-api` for Phase 4. Backend `/health` returned `200 OK` (`database: connected`, `ollama_enabled: false`). |
-| `T-ENV-02` | Live | **PASS (Diagnosed)** | Confirmed nothing listens on `:5174`; `sentinel-frontend` holds `:5173`. Local `npm run dev` falls back to `:5174`; stopping local Vite leaves open `:5174` browser tabs hitting `ERR_CONNECTION_REFUSED` on `ws://localhost:5174/`. |
-| `T-FE-01` | Inspection + Live | **FAIL** | `:5173` serves production bundle (`200 OK`). Code inspection confirms fixed `w-64` sidebar in `AppLayout.tsx` breaks mobile layouts (`<768px`), and `CopilotPage`, `FaultLabPage`, `IncidentsPage`, `ReportsPage`, `ServicesPage` lack `catch`/retry error UIs. |
-
----
-
-## 2. Phase 3 — Observability Results
-
-| Test ID | Type | Result | Evidence / Observation |
-| :--- | :--- | :--- | :--- |
-| `T-OBS-01` | Live | **PASS (after start)** | Prometheus `/api/v1/targets` accurately showed `demo-api` `down` while exited, and `up` after start; `demo-worker` `up` (`5s` scrape). |
-| `T-OBS-02` | Live | **FAIL** | Even with `demo-api` down for 25 minutes in Prometheus, **0 Sentinel incidents** existed (`GET /api/incidents` -> `[]`). No background poller or Prometheus Alertmanager webhook exists. |
-| `T-OBS-03` | Live | **FAIL** | Loki `/loki/api/v1/query_range?query={job=~".+"}` returned `result: []` (0 entries). Loki's actual indexed labels are `["container","service","service_name"]`; `{service=~".+"}` returned real streams. |
-| `T-OBS-04` | Live | **PASS (Partial)** | Tempo `/api/search` returned 20+ real spans (noisy `GET /metrics` scrapes). Grafana `/api/datasources` has 3 datasources; `/api/search` returned `[]` (no dashboards provisioned). |
+| Scenario | Check | Type | Result | Observed Evidence |
+| :--- | :--- | :--- | :--- | :--- |
+| **A** | Stop `demo-api` -> auto-detection via Prometheus/Alertmanager + poller | Live | **PASS** | `INC-011` auto-created in `14.1s` (`source=prometheus_alertmanager`, `affected=['demo-api']`). Acknowledge `200 OK`. |
+| **B** | Multi-agent investigation on `INC-011` + Hindsight bank auto-provisioning | Live | **PASS** | `HINDSIGHT_STATUS: success`; Investigation `COMPLETED`, `abstained=False`, `provider=openrouter`, hypothesis + `restart_demo_api` proposed. (`historical_memory_analyst` used deterministic fallback on that run while `metrics_analyst`, `trace_dependency_investigator`, `log_investigator` ran on OpenRouter.) |
+| **D** | Fault Lab `network_degradation` (Toxiproxy 750ms) | Live | **PASS** | `INC-012` opened (`anomalies_detected=1`), `proxy_probes=[200..200]` routed through Toxiproxy. |
+| **D2** | Fault Lab `http_5xx_spike` instant detection (`t=0.2s`) | Live | **FAIL** | Returned `anomalies_detected=0` immediately before Prometheus scraped the new 5xx counter (requires >=5s–10s scrape interval). |
+| **F** | Controlled recovery (`approve` -> `execute` `restart_demo_api` via `docker-proxy`) | Live | **PASS** | `Approved: 200`, `Executed: 200 executed` (`docker_socket_proxy_restart`, `status_code=204`). |
+| **G** | Independent Verification (`FAILED` while down -> `VERIFIED` after restart) | Live | **PASS** | Before restart: `status=FAILED`, `health_passed=False` (not resolved). After restart: `status=VERIFIED`, `outcome=successful`, `incident.status=resolved`, `verification_status=VERIFIED`. |
+| **H** | Live Monitoring Overview (`/api/monitoring/overview`) | Live | **PASS** | Returned `last_updated` UTC timestamp, `logs=50` via `{service=~".+"}`, `firing_alerts=9`, live targets & service statuses. |
+| **I** | Auto-updated Markdown, PDF, and JSON Reports | Live | **PASS** | Auto-updated across lifecycle (`version=6`, `last_trigger_event=incident_resolved`), PDF `7359` bytes, JSON `status=resolved`, `verification.status=VERIFIED`. |
+| **J** | Copilot Chat Deletion & User Isolation | Live | **PASS** | Cross-user delete by `admin` -> `404`; owner delete -> `200 {'deleted': True}`; second conversation preserved. |
+| **LLM** | Live Groq vs OpenRouter Fallback | Live / Blocked | **BLOCKED (Groq) / PASS (OpenRouter)** | Groq returned `401 Invalid API Key`; OpenRouter `openai/gpt-4o-mini` returned `200 OK` via automatic failover. |
 
 ---
 
-## 3. Phase 4 — Fault Injection Results (All Isolated to Demo Environment)
+## 2. Automated Test Suites (Mocked & Isolated)
 
-| Test ID | Fault Injected | Target | Expected | Actual Result | Detection Time | Incident | Investigation | Recovery / Verify |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `T-FLT-01` | `demo-api` downtime (Exited) | `demo-api` | Detect down, investigate, verify fails while down | Detected `demo-api` & false-down `demo-postgres` | `7155 ms` (manual `/detection/run`) | `INC-001` (`real`) | **ABSTAINED** (`insufficient_evidence`, `39496 ms`) | `0` proposals; verify while down -> `failed` (`health_passed=False`) |
-| `T-FLT-02` | `http_5xx_spike` (25s, med) | `demo-api` | Detect HTTP 5xx > 5% | Fault activated; `0` anomalies at start & `+6s` re-scan | Not detected | None | N/A | Experiment stopped cleanly (`200`) |
-| `T-FLT-03` | `database_unavailable` (25s, med) | `demo-postgres` | Detect DB down, root cause DB pool, propose reset | Detected `service_health_status=0.5` x2 | `280 ms` | `INC-002` (`simulated`) | **ABSTAINED** (`insufficient_evidence`, `56208 ms`) | `0` proposals; stopped cleanly (`200`) |
-| `T-FLT-04` | `network_degradation` (Toxiproxy 750ms) | `toxiproxy-gateway` | Detect latency > 500ms | Toxic added to Toxiproxy; `0` anomalies at start & `+6s` | Not detected | None | N/A | Stopped & toxic cleared (`200`) |
-| `T-FLT-05` | `cpu_overload` (25s, high) | `demo-api` | Detect CPU >= 80% | `0` at start; `cpu_utilization_pct=95.2` at `+6s` re-scan | `~6000 ms` | `INC-003` (`simulated`) | **ABSTAINED** (`insufficient_evidence`, `70445 ms`) | `0` proposals; stopped cleanly (`200`) |
-| `T-FLT-06` | `traffic_spike` (25s, med) | `demo-api` | k6 spike detected | `k6` absent; async burst 25 reqs; `0` anomalies at start & `+6s` | Not detected | None | N/A | Stopped cleanly (`200`) |
-| `T-FLT-07` | `api_latency_spike` (25s, high) | `demo-api` | Detect latency spike, propose feature flag disable/reset | `avg_latency_ms=261.0153` via baseline deviation | `9279 ms` | `INC-004` (`simulated`) | **ABSTAINED** (`insufficient_evidence`, `33110 ms`) | `0` proposals; stopped cleanly (`200`) |
-| `T-FLT-08` | `memory_pressure` (25s, high) | `demo-api` | Detect memory >= 82% | `memory_utilization_pct=93.8` at `+6s` re-scan | `~6000 ms` | Attached to `INC-004` | Not re-run | Manual `restore_demo_config` proposed -> approved -> executed -> verified `successful` -> `resolved` |
+### Backend (`D:\SENTINEL\.venv\Scripts\python.exe -m pytest -v`) — **14 passed, 0 failed** (`27.22s`)
+1. `test_register_login_and_me` — **PASSED**
+2. `test_viewer_cannot_trigger_fault_or_approve_recovery` — **PASSED**
+3. `test_settings_never_expose_api_keys` — **PASSED**
+4. `test_secret_redaction_and_untrusted_wrapping` — **PASSED**
+5. `test_metric_calculations_and_zero_guards` — **PASSED**
+6. `test_isolation_forest_requires_sufficient_history` — **PASSED**
+7. `test_alertmanager_webhook_and_mocked_investigation_and_failed_verification` — **PASSED** (Scenario B, C, G mocked)
+8. `test_investigation_abstains_when_no_evidence_present` — **PASSED**
+9. `test_investigation_reports_failure_when_llm_unavailable` — **PASSED** (Scenario C: `status="FAILED"`, no fabricated root cause)
+10. `test_dependency_graph_backtrack_copilot_and_chat_deletion` — **PASSED** (Scenario J: chat delete + isolation)
+11. `test_groq_to_openrouter_fallback` — **PASSED**
+12. `test_invalid_structured_output_rejected` — **PASSED**
+13. `test_hindsight_retain_recall_and_degradation` — **PASSED**
+14. `test_three_level_risk_policy_recovery_and_reports` — **PASSED** (Scenario E, F, G, I: Level 1/2/3 risk tiers, approval gate, MD/PDF/JSON export)
 
----
+### Frontend (`npm test` in `D:\SENTINEL\frontend`) — **6 passed, 0 failed** (`8.08s`)
+1. `StatusBadge` & `EmptyState` rendering — **PASSED**
+2. `LoginPage` rendering & form toggle — **PASSED**
+3. `FaultLabPage` scenarios & simulated badge — **PASSED**
+4. `RecoveryPage` action catalog & approval controls — **PASSED**
+5. `CopilotPage` delete conversation & confirmation modal — **PASSED**
+6. `MonitoringPage` `monitoring_unavailable` state without fabricated metrics — **PASSED**
 
-## 4. Phase 5 & 6 — Multi-Agent & LLM Provider Results
-
-| Test ID | Type | Result | Evidence / Observation |
-| :--- | :--- | :--- | :--- |
-| `T-AGT-01` | Live (`metrics_analyst`) | **PASS** | Ran on OpenRouter (`openai/gpt-4o-mini`), cited real Prometheus/health alerts (`2–5` findings). |
-| `T-AGT-02` | Live (`log_investigator`) | **FAIL** | Always received `0` logs because Loki query used `{job=~".+"}` instead of `{service=~".+"}`. |
-| `T-AGT-03` | Live (`trace_dependency_investigator`) | **FAIL** | OpenRouter output rejected by `SpecialistAgentOutput` (`provenance` got `'tempo'` or `'otel_and_dependencies'` instead of `'real' \| 'simulated' \| 'hypothesis'`). Fell back to deterministic `None`. |
-| `T-AGT-04` | Live (`historical_memory_analyst`) | **FAIL** | OpenRouter output rejected by `SpecialistAgentOutput` (`provenance` got `'historical_memory'`), AND Hindsight returned `404 Bank 'sentinel-default' not found`. |
-| `T-AGT-05..06` | Live (`coordinator`, `remediation_planner`) | **FAIL** | Abstained with `insufficient_evidence` on all 4 real/simulated incidents (`INC-001`–`INC-004`), generating **0 hypotheses** and **0 recovery proposals**. |
-| `T-AGT-07` | Live (`verification_analyst`) | **PASS** | Correctly returned `failed` on `INC-001` (down) and `successful` on `INC-004` (after `restore_demo_config`). |
-| `T-LLM-01..03` | Live (Groq) | **BLOCKED** | `POST https://api.groq.com/openai/v1/chat/completions` returned `401 Invalid API Key` for current `.env` key. |
-| `T-LLM-04` | Live (Groq -> OpenRouter fallback) | **PASS** | Groq `401` automatically fell back to OpenRouter `openai/gpt-4o-mini` (`200 OK`) in both Copilot and Investigation (though `401` wasted 3 retry attempts + `1.5s` sleep per call). |
-| `T-LLM-05..07` | Mocked (`pytest`) | **PASS** | Mocked Groq->OpenRouter 503 fallback, invalid structured output rejection, and timeout/retry paths passed. |
-
----
-
-## 5. Phase 7, 8, 9 — Copilot, Memory, Recovery & Reporting Results
-
-| Test ID | Type | Result | Evidence / Observation |
-| :--- | :--- | :--- | :--- |
-| `T-COP-01..04` | Live | **PASS** | Copilot chat (`200`), PostgreSQL conversation list/history (`200`), and cross-user isolation (`admin` accessing `operator` conv -> `404`) all passed. |
-| `T-COP-05` | Live (Hindsight) | **FAIL** | Hindsight `GET /health` is `200`, `GET /v1/default/banks` is `200`, but `sentinel-default` bank returns `404 Bank not found`; all live recall/retain operations marked `degraded`. |
-| `T-COP-06` | Audit (CRUD/UI) | **FAIL (Missing)** | Missing: `DELETE` chat, `PATCH` rename chat, `POST` new empty chat, mobile chat layout, and error/retry UI. |
-| `T-REC-01..05` | Live | **PASS** | Invalid target `sentinel-postgres` (`403`), invalid action `exec_bash` (`403`), unapproved execution (`403`), duplicate execution (`403`), and full `approve -> execute -> verify -> resolved` (`200`, `resolved`) all passed. |
-| `T-REP-01..03` | Live | **PASS** | Markdown (`3098` chars, `201`), PDF (`5168` bytes, `application/pdf`, `200`), and missing incident (`404`) passed. |
-| `T-REP-04` | Audit | **FAIL (Missing)** | Automatic report generation upon incident resolution and JSON report export are not implemented. |
-
----
-
-## 6. Phase 10 — Automated Test Suites
-
-| Suite | Command | Scope | Result |
-| :--- | :--- | :--- | :--- |
-| Backend `pytest` | `D:\SENTINEL\.venv\Scripts\python.exe -m pytest -v` | 13 tests (isolated SQLite + `respx` mocks) | **13 passed, 0 failed** (`15.44s`) |
-| Frontend `vitest` | `npm test` (in `D:\SENTINEL\frontend`) | 4 component/page tests (`jsdom` + mocked `fetch`) | **4 passed, 0 failed** (`2.17s`) |
+### Production Build (`npm run build` in `D:\SENTINEL\frontend`)
+- `tsc -b && vite build` — **PASSED** (`dist/` built cleanly).

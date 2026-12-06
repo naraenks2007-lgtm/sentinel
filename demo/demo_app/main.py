@@ -145,7 +145,7 @@ if OTEL_ENDPOINT:
     exporter = OTLPSpanExporter(endpoint=f"{OTEL_ENDPOINT.rstrip('/')}/v1/traces")
     provider.add_span_processor(BatchSpanProcessor(exporter))
 trace.set_tracer_provider(provider)
-FastAPIInstrumentor.instrument_app(app)
+FastAPIInstrumentor.instrument_app(app, excluded_urls="metrics,health")
 
 
 async def _forward_span_summary(path: str, duration_ms: float, status_code: int) -> None:

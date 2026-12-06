@@ -50,3 +50,6 @@ def configure_logging(level: str = "INFO") -> None:
     handler.setFormatter(JsonLogFormatter())
     root.handlers.clear()
     root.addHandler(handler)
+    # Prevent periodic background polling from flooding stdout with per-request httpx logs
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)

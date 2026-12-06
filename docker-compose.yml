@@ -39,6 +39,7 @@ services:
     build:
       context: ./demo/demo_app
     container_name: sentinel-demo-api
+    restart: unless-stopped
     environment:
       DEMO_DATABASE_URL: postgresql+asyncpg://demo:demo_dev_password@demo-postgres:5432/demo_orders
       DEMO_CONTROL_TOKEN: ${DEMO_CONTROL_TOKEN:-sentinel-demo-internal-token}
@@ -86,8 +87,39 @@ services:
       - "--storage.tsdb.retention.time=24h"
     volumes:
       - ./infrastructure/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infrastructure/prometheus/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
     ports:
       - "9090:9090"
+    networks:
+      - sentinel-net
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: sentinel-alertmanager
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+    volumes:
+      - ./infrastructure/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports:
+      - "9093:9093"
+    networks:
+      - sentinel-net
+
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:0.2.0
+    container_name: sentinel-docker-proxy
+    environment:
+      CONTAINERS: 1
+      POST: 1
+      ALLOW_START: 1
+      ALLOW_RESTARTS: 1
+      EXEC: 0
+      IMAGES: 0
+      VOLUMES: 0
+      NETWORKS: 0
+      INFO: 1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
       - sentinel-net
 
@@ -174,8 +206,18 @@ services:
       OTEL_ENDPOINT: http://otel-collector:4318
       DEMO_API_URL: http://demo-api:8001
       DEMO_WORKER_URL: http://demo-worker:8002
+      DEMO_POSTGRES_HOST: demo-postgres
+      DEMO_POSTGRES_PORT: 5432
       TOXIPROXY_URL: http://toxiproxy:8474
-      ENABLE_DOCKER_RECOVERY: "false"
+      ENABLE_DOCKER_RECOVERY: "true"
+      DOCKER_PROXY_URL: http://docker-proxy:2375
+      AUTO_POLLING_ENABLED: "true"
+      AUTO_POLLING_INTERVAL_SECONDS: 15
+      AUTO_HEAL_ON_INCIDENT: "true"
+      OLLAMA_ENABLED: "true"
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      OLLAMA_MODEL: qwen3:8b
+      LLM_PRIMARY_PROVIDER: ollama
     ports:
       - "8000:8000"
     depends_on:

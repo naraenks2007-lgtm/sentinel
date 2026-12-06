@@ -1,4 +1,4 @@
-"""Hindsight persistent contextual memory adapter with secret filtering and graceful degradation."""
+"""Hindsight persistent contextual memory adapter with auto-bank provisioning, secret filtering, and graceful degradation."""
 
 import logging
 import re
@@ -11,6 +11,8 @@ import httpx
 from app.core.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
+
+_ENSURED_BANKS: set[str] = set()
 
 _SECRET_SCRUB = [
     re.compile(r"(gsk_[A-Za-z0-9_-]{8,})"),
@@ -59,8 +61,34 @@ class HindsightClient:
             "Content-Type": "application/json",
         }
 
-    def _bank_url(self, bank_id: str, suffix: str) -> str:
-        return f"{self.base_url}/v1/{self.tenant}/banks/{bank_id}/{suffix.lstrip('/')}"
+    def _bank_url(self, bank_id: str, suffix: str = "") -> str:
+        tail = f"/{suffix.lstrip('/')}" if suffix else ""
+        return f"{self.base_url}/v1/{self.tenant}/banks/{bank_id}{tail}"
+
+    async def ensure_bank(self, bank_id: str) -> None:
+        """Ensure the Hindsight memory bank exists before querying/retaining (idempotent PUT)."""
+        if not self.is_configured() or bank_id in _ENSURED_BANKS:
+            return
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                check = await client.get(self._bank_url(bank_id, "memories/list"), headers=self._headers(), params={"limit": 1})
+                if check.status_code == 200:
+                    _ENSURED_BANKS.add(bank_id)
+                    return
+                if check.status_code == 404:
+                    put_resp = await client.put(
+                        self._bank_url(bank_id),
+                        headers=self._headers(),
+                        json={
+                            "name": f"Sentinel Bank ({bank_id})",
+                            "mission": "Persistent contextual memory for Project Sentinel incident investigations and resolutions.",
+                        },
+                    )
+                    if put_resp.status_code in (200, 201):
+                        _ENSURED_BANKS.add(bank_id)
+                        logger.info("Auto-provisioned Hindsight memory bank '%s'", bank_id)
+        except Exception as exc:
+            logger.debug("ensure_bank skipped due to error: %s", exc)
 
     async def retain(
         self,
@@ -79,6 +107,7 @@ class HindsightClient:
                 error="HINDSIGHT_API_KEY is not configured; using PostgreSQL fallback only.",
             )
 
+        await self.ensure_bank(bank_id)
         safe_content = scrub_sensitive_text(content)
         safe_context = scrub_sensitive_text(context)
         item: dict[str, Any] = {"content": safe_content}
@@ -126,6 +155,7 @@ class HindsightClient:
                 error="HINDSIGHT_API_KEY is not configured; using PostgreSQL fallback.",
             )
 
+        await self.ensure_bank(bank_id)
         payload: dict[str, Any] = {"query": query, "budget": budget}
         if types:
             payload["types"] = types
@@ -153,7 +183,7 @@ class HindsightClient:
             )
 
     async def check_health(self, bank_id: str) -> HindsightOperationResult:
-        """Check Hindsight connectivity and configuration status."""
+        """Check Hindsight connectivity and bank readiness."""
         if not self.is_configured():
             return HindsightOperationResult(
                 status="unconfigured",
@@ -161,6 +191,7 @@ class HindsightClient:
             )
         start = time.perf_counter()
         try:
+            await self.ensure_bank(bank_id)
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 resp = await client.get(
                     self._bank_url(bank_id, "memories/list"),
@@ -170,6 +201,13 @@ class HindsightClient:
                 resp.raise_for_status()
             latency = int((time.perf_counter() - start) * 1000)
             return HindsightOperationResult(status="success", latency_ms=latency)
+        except httpx.HTTPStatusError as exc:
+            latency = int((time.perf_counter() - start) * 1000)
+            return HindsightOperationResult(
+                status="degraded",
+                latency_ms=latency,
+                error=f"Hindsight HTTP {exc.response.status_code} for bank '{bank_id}'",
+            )
         except Exception as exc:
             latency = int((time.perf_counter() - start) * 1000)
             return HindsightOperationResult(

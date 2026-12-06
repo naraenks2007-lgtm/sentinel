@@ -54,7 +54,7 @@ DEMO_SERVICES = [
         "name": "Demo PostgreSQL Database",
         "service_type": "database",
         "owner": "data-platform",
-        "health_endpoint": "{DEMO_API_URL}/health/db",
+        "health_endpoint": "tcp://{DEMO_POSTGRES_HOST}:{DEMO_POSTGRES_PORT}",
         "version": "16",
         "metadata_json": {"tier": "data", "description": "Primary relational datastore for Demo API"},
     },
@@ -75,8 +75,10 @@ ALLOWLISTED_ACTIONS = [
         "description": "Execute a read-only bounded health check against Demo API, Worker, and DB readiness.",
         "allowed_target": "demo-api",
         "risk_level": "low",
+        "risk_tier": 1,
         "required_role": "viewer",
         "requires_approval": False,
+        "auto_approve_policy": True,
         "timeout_seconds": 15,
         "preconditions": ["target_in_demo_allowlist"],
         "rollback_notes": "Read-only diagnostic check; no state mutation.",
@@ -87,8 +89,10 @@ ALLOWLISTED_ACTIONS = [
         "description": "Turn off the simulated buggy checkout/latency feature flag on Demo API.",
         "allowed_target": "demo-api",
         "risk_level": "low",
+        "risk_tier": 1,
         "required_role": "operator",
-        "requires_approval": True,
+        "requires_approval": False,
+        "auto_approve_policy": True,
         "timeout_seconds": 20,
         "preconditions": ["target_in_demo_allowlist", "demo_api_reachable_or_controllable"],
         "rollback_notes": "Feature flag state can be re-enabled in Fault Injection Lab.",
@@ -99,8 +103,10 @@ ALLOWLISTED_ACTIONS = [
         "description": "Reset Demo API latency, error-rate, DB pool, and feature-flag settings to safe defaults.",
         "allowed_target": "demo-api",
         "risk_level": "low",
+        "risk_tier": 1,
         "required_role": "operator",
-        "requires_approval": True,
+        "requires_approval": False,
+        "auto_approve_policy": True,
         "timeout_seconds": 25,
         "preconditions": ["target_in_demo_allowlist"],
         "rollback_notes": "Previous fault parameters are preserved in fault_experiments table.",
@@ -111,8 +117,10 @@ ALLOWLISTED_ACTIONS = [
         "description": "Revert the most recent configuration mutation (e.g., aggressive pool limit or toxiproxy fault).",
         "allowed_target": "demo-api",
         "risk_level": "medium",
+        "risk_tier": 2,
         "required_role": "operator",
         "requires_approval": True,
+        "auto_approve_policy": False,
         "timeout_seconds": 25,
         "preconditions": ["target_in_demo_allowlist"],
         "rollback_notes": "Restores prior config snapshot.",
@@ -123,8 +131,10 @@ ALLOWLISTED_ACTIONS = [
         "description": "Perform a controlled reset/restart of the isolated Demo Fulfillment Worker.",
         "allowed_target": "demo-worker",
         "risk_level": "medium",
+        "risk_tier": 2,
         "required_role": "operator",
         "requires_approval": True,
+        "auto_approve_policy": False,
         "timeout_seconds": 45,
         "preconditions": ["target_in_demo_allowlist"],
         "rollback_notes": "In-flight demo jobs are re-queued cleanly.",
@@ -135,11 +145,27 @@ ALLOWLISTED_ACTIONS = [
         "description": "Perform a controlled restart/recycle of the isolated Demo API container or process state.",
         "allowed_target": "demo-api",
         "risk_level": "medium",
+        "risk_tier": 2,
         "required_role": "operator",
         "requires_approval": True,
+        "auto_approve_policy": False,
         "timeout_seconds": 45,
         "preconditions": ["target_in_demo_allowlist"],
         "rollback_notes": "Service resets to clean startup configuration.",
+    },
+    {
+        "action_key": "recycle_demo_db_connections",
+        "name": "Recycle Demo PostgreSQL Connection Pool (High Risk)",
+        "description": "Reset Demo API database pool and verify Demo PostgreSQL readiness. Requires mandatory human approval.",
+        "allowed_target": "demo-postgres",
+        "risk_level": "high",
+        "risk_tier": 3,
+        "required_role": "operator",
+        "requires_approval": True,
+        "auto_approve_policy": False,
+        "timeout_seconds": 45,
+        "preconditions": ["target_in_demo_allowlist", "human_approval_verified"],
+        "rollback_notes": "Connections automatically re-establish on next query.",
     },
 ]
 
@@ -205,6 +231,8 @@ async def ensure_seed_data(db: AsyncSession) -> Workspace:
                 DEMO_API_URL=settings.DEMO_API_URL.rstrip("/"),
                 DEMO_WORKER_URL=settings.DEMO_WORKER_URL.rstrip("/"),
                 TOXIPROXY_URL=settings.TOXIPROXY_URL.rstrip("/"),
+                DEMO_POSTGRES_HOST=settings.DEMO_POSTGRES_HOST,
+                DEMO_POSTGRES_PORT=settings.DEMO_POSTGRES_PORT,
             )
         if not svc:
             svc = Service(
@@ -221,6 +249,8 @@ async def ensure_seed_data(db: AsyncSession) -> Workspace:
             )
             db.add(svc)
             await db.flush()
+        elif svc.slug == "demo-postgres" and endpoint and svc.health_endpoint != endpoint:
+            svc.health_endpoint = endpoint
         service_map[svc.slug] = svc
 
     # Dependencies
@@ -275,8 +305,16 @@ async def ensure_seed_data(db: AsyncSession) -> Workspace:
         res = await db.execute(
             select(RemediationAction).where(RemediationAction.action_key == act_def["action_key"])
         )
-        if not res.scalar_one_or_none():
+        existing_act = res.scalar_one_or_none()
+        if not existing_act:
             db.add(RemediationAction(**act_def))
+        else:
+            existing_act.risk_level = act_def["risk_level"]
+            existing_act.risk_tier = act_def["risk_tier"]
+            existing_act.requires_approval = act_def["requires_approval"]
+            existing_act.auto_approve_policy = act_def["auto_approve_policy"]
+            existing_act.allowed_target = act_def["allowed_target"]
+            existing_act.description = act_def["description"]
 
     await db.flush()
     return workspace

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Plus } from 'lucide-react';
+import { Plus, Wrench } from 'lucide-react';
 import { EmptyState } from '../components/EmptyState';
 import { StatusBadge } from '../components/StatusBadge';
 import { apiFetch } from '../services/api';
@@ -14,6 +14,9 @@ export function IncidentsPage() {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [severity, setSeverity] = useState<'low' | 'medium' | 'high' | 'critical'>('high');
+  const [recoveringId, setRecoveringId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   async function load() {
     const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : '';
@@ -42,6 +45,27 @@ export function IncidentsPage() {
     setDescription('');
     setShowCreate(false);
     await load();
+  }
+
+  async function handleRecover(inc: IncidentItem) {
+    setRecoveringId(inc.id);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await apiFetch<{
+        incident_status: string;
+        recovery?: { action_key: string; status: string } | null;
+        verification?: { status: string; outcome: string } | null;
+      }>(`/api/incidents/${inc.id}/recover`, { method: 'POST' });
+      const act = res.recovery ? `${res.recovery.action_key} (${res.recovery.status})` : 'checked';
+      const ver = res.verification ? `Verification: ${res.verification.status}` : '';
+      setFeedback(`${inc.incident_code}: ${act}. ${ver}`.trim());
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Recovery failed for ${inc.incident_code}`);
+    } finally {
+      setRecoveringId(null);
+    }
   }
 
   const filtered = incidents.filter(
@@ -99,6 +123,9 @@ export function IncidentsPage() {
         </form>
       )}
 
+      {error && <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">{error}</div>}
+      {feedback && <div className="rounded border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">{feedback}</div>}
+
       <div className="flex flex-wrap gap-3">
         <input
           value={search}
@@ -150,12 +177,23 @@ export function IncidentsPage() {
                   <td className="px-4 py-3"><StatusBadge label={inc.provenance} /></td>
                   <td className="px-4 py-3 text-slate-300">{inc.affected_services.join(', ') || '-'}</td>
                   <td className="px-4 py-3 text-right">
-                    <Link
-                      to={`/incidents/${inc.id}`}
-                      className="rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700"
-                    >
-                      Inspect
-                    </Link>
+                    <div className="flex items-center justify-end gap-2">
+                      {inc.status !== 'resolved' && (
+                        <button
+                          onClick={() => handleRecover(inc)}
+                          disabled={recoveringId === inc.id}
+                          className="inline-flex items-center gap-1 rounded bg-amber-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                        >
+                          <Wrench className="h-3 w-3" /> {recoveringId === inc.id ? 'Recovering...' : 'Recover'}
+                        </button>
+                      )}
+                      <Link
+                        to={`/incidents/${inc.id}`}
+                        className="rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700"
+                      >
+                        Inspect
+                      </Link>
+                    </div>
                   </td>
                 </tr>
               ))}

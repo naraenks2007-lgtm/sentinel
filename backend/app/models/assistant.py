@@ -99,8 +99,12 @@ class GeneratedReport(Base):
         String(36), ForeignKey("incidents.id", ondelete="CASCADE"), nullable=False, index=True
     )
     title: Mapped[str] = mapped_column(String(255), nullable=False)
-    report_format: Mapped[str] = mapped_column(String(16), default="markdown", nullable=False)  # markdown | pdf
+    report_format: Mapped[str] = mapped_column(String(16), default="markdown", nullable=False)  # markdown | pdf | json
     markdown_content: Mapped[str] = mapped_column(Text, nullable=False)
+    json_content: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     file_path: Mapped[str | None] = mapped_column(String(255), nullable=True)
     generated_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    last_trigger_event: Mapped[str] = mapped_column(String(64), default="manual", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False)

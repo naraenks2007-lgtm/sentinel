@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { BrainCircuit } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { BrainCircuit, CheckCircle2, Play, ShieldCheck, Wrench } from 'lucide-react';
 import { EmptyState } from '../components/EmptyState';
 import { StatusBadge } from '../components/StatusBadge';
 import { apiFetch } from '../services/api';
@@ -18,12 +19,37 @@ interface Finding {
   latency_ms: number;
 }
 
+interface RecoveryItem {
+  id: string;
+  action_key: string;
+  target_service: string;
+  risk_level: string;
+  risk_tier?: number;
+  status: string;
+  rationale: string;
+  error_message: string | null;
+}
+
 export function InvestigationPage() {
   const [incidents, setIncidents] = useState<IncidentItem[]>([]);
   const [selectedId, setSelectedId] = useState('');
   const [findings, setFindings] = useState<Finding[]>([]);
   const [hypotheses, setHypotheses] = useState<Array<{ id: string; hypothesis: string; confidence_label: string; calibration_status: string; recommended_action_id: string | null }>>([]);
+  const [recoveries, setRecoveries] = useState<RecoveryItem[]>([]);
   const [running, setRunning] = useState(false);
+  const [actionMsg, setActionMsg] = useState<string | null>(null);
+  const [actionErr, setActionErr] = useState<string | null>(null);
+
+  async function loadIncidentInvestigation(incId: string) {
+    const [f, h, d] = await Promise.all([
+      apiFetch<Finding[]>(`/api/incidents/${incId}/findings`),
+      apiFetch<Array<{ id: string; hypothesis: string; confidence_label: string; calibration_status: string; recommended_action_id: string | null }>>(`/api/incidents/${incId}/hypotheses`),
+      apiFetch<{ recoveries: RecoveryItem[] }>(`/api/incidents/${incId}`).catch(() => ({ recoveries: [] })),
+    ]);
+    setFindings(f);
+    setHypotheses(h);
+    setRecoveries(d.recoveries || []);
+  }
 
   useEffect(() => {
     apiFetch<IncidentItem[]>('/api/incidents').then((list) => {
@@ -34,26 +60,77 @@ export function InvestigationPage() {
 
   useEffect(() => {
     if (!selectedId) return;
-    Promise.all([
-      apiFetch<Finding[]>(`/api/incidents/${selectedId}/findings`),
-      apiFetch<Array<{ id: string; hypothesis: string; confidence_label: string; calibration_status: string; recommended_action_id: string | null }>>(`/api/incidents/${selectedId}/hypotheses`),
-    ]).then(([f, h]) => {
-      setFindings(f);
-      setHypotheses(h);
+    loadIncidentInvestigation(selectedId).catch((err) => {
+      setActionErr(err instanceof Error ? err.message : 'Failed to load investigation');
     });
   }, [selectedId]);
 
   async function triggerInvestigation() {
     if (!selectedId) return;
     setRunning(true);
+    setActionErr(null);
+    setActionMsg(null);
     try {
-      await apiFetch(`/api/incidents/${selectedId}/investigate`, { method: 'POST' });
-      const [f, h] = await Promise.all([
-        apiFetch<Finding[]>(`/api/incidents/${selectedId}/findings`),
-        apiFetch<Array<{ id: string; hypothesis: string; confidence_label: string; calibration_status: string; recommended_action_id: string | null }>>(`/api/incidents/${selectedId}/hypotheses`),
-      ]);
-      setFindings(f);
-      setHypotheses(h);
+      const res = await apiFetch<{ status: string; message?: string }>(`/api/incidents/${selectedId}/investigate`, { method: 'POST' });
+      setActionMsg(`Investigation ${res.status}${res.message ? `: ${res.message}` : ''}`);
+      await loadIncidentInvestigation(selectedId);
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : 'Investigation failed');
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  async function handleRecoveryAction(execId: string, act: 'approve' | 'execute') {
+    setRunning(true);
+    setActionErr(null);
+    setActionMsg(null);
+    try {
+      const body = act === 'approve' ? JSON.stringify({ comment: 'Approved from Investigation view' }) : undefined;
+      await apiFetch(`/api/recovery/${execId}/${act}`, { method: 'POST', body });
+      setActionMsg(act === 'approve' ? 'Recovery approved. Click Execute to run it.' : 'Recovery executed. Click Verify Recovery to confirm health.');
+      await loadIncidentInvestigation(selectedId);
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : `Recovery ${act} failed`);
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  async function handleVerify() {
+    if (!selectedId) return;
+    setRunning(true);
+    setActionErr(null);
+    setActionMsg(null);
+    try {
+      const lastExec = recoveries.find((r) => r.status === 'executed');
+      const qs = lastExec ? `?recovery_execution_id=${lastExec.id}` : '';
+      const res = await apiFetch<{ status?: string; outcome: string }>(`/api/incidents/${selectedId}/verify${qs}`, { method: 'POST' });
+      setActionMsg(`Verification ${res.status || res.outcome}: ${res.outcome}`);
+      await loadIncidentInvestigation(selectedId);
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : 'Verification failed');
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  async function handleAiRecover() {
+    if (!selectedId) return;
+    setRunning(true);
+    setActionErr(null);
+    setActionMsg(null);
+    try {
+      const res = await apiFetch<{
+        recovery?: { action_key: string; status: string } | null;
+        verification?: { status: string; outcome: string } | null;
+      }>(`/api/incidents/${selectedId}/recover`, { method: 'POST' });
+      const act = res.recovery ? `${res.recovery.action_key} (${res.recovery.status})` : 'no action';
+      const ver = res.verification ? `Verification ${res.verification.status} (${res.verification.outcome})` : '';
+      setActionMsg(`AI Recovery: ${act}. ${ver}`.trim());
+      await loadIncidentInvestigation(selectedId);
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : 'AI recovery failed');
     } finally {
       setRunning(false);
     }
@@ -83,8 +160,29 @@ export function InvestigationPage() {
           >
             <BrainCircuit className="h-3.5 w-3.5" /> {running ? 'Investigating...' : 'Run Investigation'}
           </button>
+          {selectedId && (
+            <>
+              <button
+                onClick={handleAiRecover}
+                disabled={running}
+                className="flex items-center gap-1.5 rounded bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+              >
+                <Wrench className="h-3.5 w-3.5" /> {running ? 'Working...' : 'Recover with AI'}
+              </button>
+              <button
+                onClick={handleVerify}
+                disabled={running}
+                className="flex items-center gap-1.5 rounded bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" /> Verify Recovery
+              </button>
+            </>
+          )}
         </div>
       </div>
+
+      {actionErr && <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">{actionErr}</div>}
+      {actionMsg && <div className="rounded border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">{actionMsg}</div>}
 
       {findings.length === 0 ? (
         <EmptyState
@@ -141,6 +239,51 @@ export function InvestigationPage() {
               ))
             )}
           </div>
+
+          {recoveries.length > 0 && (
+            <div className="panel-card space-y-2">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-white">AI Recovery Proposals</h2>
+                <Link to={`/incidents/${selectedId}`} className="text-xs text-sky-400 hover:underline">
+                  Full Incident View →
+                </Link>
+              </div>
+              {recoveries.map((rec) => (
+                <div key={rec.id} className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/70 p-3 text-xs">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono font-semibold text-white">{rec.action_key}</span>
+                      <StatusBadge label={rec.target_service} />
+                      <StatusBadge label={`Level ${rec.risk_tier || 2}`} />
+                      <StatusBadge label={rec.status} />
+                    </div>
+                    <div className="text-slate-400">{rec.rationale}</div>
+                    {rec.error_message && <div className="text-rose-400">{rec.error_message}</div>}
+                  </div>
+                  <div className="flex gap-2">
+                    {rec.status === 'pending_approval' && (
+                      <button
+                        onClick={() => handleRecoveryAction(rec.id, 'approve')}
+                        disabled={running}
+                        className="flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-white hover:bg-emerald-500"
+                      >
+                        <ShieldCheck className="h-3.5 w-3.5" /> Approve
+                      </button>
+                    )}
+                    {rec.status === 'approved' && (
+                      <button
+                        onClick={() => handleRecoveryAction(rec.id, 'execute')}
+                        disabled={running}
+                        className="flex items-center gap-1 rounded bg-amber-600 px-2.5 py-1 text-white hover:bg-amber-500"
+                      >
+                        <Play className="h-3.5 w-3.5" /> Execute
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </>
       )}
     </div>

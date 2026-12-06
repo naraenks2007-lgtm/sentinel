@@ -29,8 +29,8 @@ async def dashboard_summary(
     db: AsyncSession = Depends(get_db),
 ):
     if refresh_health:
-        await check_services_health(db, workspace.id)
         await refresh_telemetry_sources_status(db, workspace.id)
+        await check_services_health(db, workspace.id)
 
     services = list((await db.execute(select(Service).where(Service.workspace_id == workspace.id))).scalars().all())
     healthy_count = sum(1 for s in services if s.status == "healthy")
@@ -102,9 +102,10 @@ async def dashboard_summary(
 @router.get("/metrics")
 async def dashboard_metrics(
     minutes: int = Query(default=30, ge=5, le=360),
-    _workspace: Workspace = Depends(get_active_workspace),
+    workspace: Workspace = Depends(get_active_workspace),
+    db: AsyncSession = Depends(get_db),
 ):
-    return await fetch_timeseries(minutes=minutes)
+    return await fetch_timeseries(minutes=minutes, db=db, workspace_id=workspace.id)
 
 
 @router.get("/activity")

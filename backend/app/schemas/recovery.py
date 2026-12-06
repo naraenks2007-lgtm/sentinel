@@ -25,8 +25,10 @@ class RemediationActionResponse(BaseModel):
     description: str
     allowed_target: str
     risk_level: str
+    risk_tier: int = 2
     required_role: str
     requires_approval: bool
+    auto_approve_policy: bool = False
     timeout_seconds: int
     preconditions: list[str]
     rollback_notes: str
@@ -46,6 +48,9 @@ class RecoveryExecutionResponse(BaseModel):
     rationale: str
     expected_impact: str
     risk_level: str
+    risk_tier: int = 2
+    supporting_evidence: list[dict[str, Any]] = Field(default_factory=list)
+    policy_decision: str = "requires_human_approval"
     status: str
     precondition_result: dict[str, Any]
     execution_output: dict[str, Any]
@@ -61,6 +66,7 @@ class VerificationResultResponse(BaseModel):
     id: str
     incident_id: str
     recovery_execution_id: str | None
+    status: str = "VERIFIED"
     outcome: str
     health_check_passed: bool
     before_metrics: dict[str, Any]
@@ -68,6 +74,9 @@ class VerificationResultResponse(BaseModel):
     log_check_summary: str
     criteria_results: list[dict[str, Any]]
     summary: str
+    next_recommendation: str | None = None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
     verified_at: datetime
 
     model_config = {"from_attributes": True}
@@ -104,4 +113,4 @@ class FaultExperimentCreateRequest(BaseModel):
 
 class ReportGenerateRequest(BaseModel):
     incident_id: str
-    report_format: Literal["markdown", "pdf"] = "markdown"
+    report_format: Literal["markdown", "pdf", "json"] = "markdown"

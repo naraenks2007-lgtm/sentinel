@@ -15,6 +15,9 @@ os.environ.setdefault("SECRET_KEY", "test-secret-key-for-sentinel-unit-tests-123
 os.environ.setdefault("GROQ_API_KEY", "")
 os.environ.setdefault("OPENROUTER_API_KEY", "")
 os.environ.setdefault("HINDSIGHT_API_KEY", "")
+os.environ.setdefault("OLLAMA_ENABLED", "false")
+os.environ.setdefault("LLM_PRIMARY_PROVIDER", "groq")
+os.environ.setdefault("AUTO_HEAL_ON_INCIDENT", "false")
 
 from app.core.security import create_access_token, hash_password
 from app.database.base import Base

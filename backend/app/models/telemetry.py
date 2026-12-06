@@ -101,6 +101,10 @@ class Alert(Base, TimestampMixin):
     source: Mapped[str] = mapped_column(String(48), default="prometheus", nullable=False)
     provenance: Mapped[str] = mapped_column(String(24), default="real", nullable=False)  # real | simulated
     status: Mapped[str] = mapped_column(String(32), default="firing", nullable=False)
+    fingerprint: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    acknowledged: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    acknowledged_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     message: Mapped[str] = mapped_column(Text, nullable=False)
     detected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 

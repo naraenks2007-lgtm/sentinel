@@ -1,12 +1,34 @@
 """Centralized exceptions and FastAPI error handlers."""
 
 import logging
+import re
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from app.core.config import get_settings
 from app.core.logging import correlation_id_var
 
 logger = logging.getLogger(__name__)
+_DEV_ORIGIN_RE = re.compile(r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$")
+
+
+def _cors_headers_for_request(request: Request) -> dict[str, str]:
+    """Attach CORS headers on exception responses (e.g. 500s caught outside CORSMiddleware)."""
+    origin = request.headers.get("origin")
+    if not origin:
+        return {}
+    settings = get_settings()
+    regex_match = bool(
+        settings.CORS_ORIGIN_REGEX and re.match(settings.CORS_ORIGIN_REGEX, origin)
+    ) or (settings.APP_ENV == "development" and bool(_DEV_ORIGIN_RE.match(origin)))
+    allowed = origin in settings.cors_origins_list or regex_match
+    if not allowed:
+        return {}
+    return {
+        "Access-Control-Allow-Origin": origin,
+        "Access-Control-Allow-Credentials": "true",
+        "Vary": "Origin",
+    }
 
 
 class SentinelError(Exception):
@@ -37,7 +59,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     """Register global exception handlers on the FastAPI app."""
 
     @app.exception_handler(SentinelError)
-    async def handle_sentinel_error(_request: Request, exc: SentinelError) -> JSONResponse:
+    async def handle_sentinel_error(request: Request, exc: SentinelError) -> JSONResponse:
         return JSONResponse(
             status_code=exc.status_code,
             content={
@@ -45,10 +67,11 @@ def register_exception_handlers(app: FastAPI) -> None:
                 "detail": exc.message,
                 "correlation_id": correlation_id_var.get("-"),
             },
+            headers=_cors_headers_for_request(request),
         )
 
     @app.exception_handler(HTTPException)
-    async def handle_http_exception(_request: Request, exc: HTTPException) -> JSONResponse:
+    async def handle_http_exception(request: Request, exc: HTTPException) -> JSONResponse:
         return JSONResponse(
             status_code=exc.status_code,
             content={
@@ -56,10 +79,11 @@ def register_exception_handlers(app: FastAPI) -> None:
                 "detail": exc.detail,
                 "correlation_id": correlation_id_var.get("-"),
             },
+            headers=_cors_headers_for_request(request),
         )
 
     @app.exception_handler(Exception)
-    async def handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
+    async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
         logger.exception("Unhandled backend error: %s", type(exc).__name__)
         return JSONResponse(
             status_code=500,
@@ -68,4 +92,5 @@ def register_exception_handlers(app: FastAPI) -> None:
                 "detail": "An unexpected internal error occurred.",
                 "correlation_id": correlation_id_var.get("-"),
             },
+            headers=_cors_headers_for_request(request),
         )
