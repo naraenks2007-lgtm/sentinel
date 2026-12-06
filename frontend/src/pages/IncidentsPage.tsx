@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Plus, Wrench } from 'lucide-react';
+import { Bot, Plus, Wrench } from 'lucide-react';
+import { DbRecoveryModal } from '../components/DbRecoveryModal';
 import { EmptyState } from '../components/EmptyState';
 import { StatusBadge } from '../components/StatusBadge';
-import { apiFetch } from '../services/api';
+import { ApiError, apiFetch } from '../services/api';
 import type { IncidentItem } from '../types/sentinel';
 
 export function IncidentsPage() {
@@ -15,17 +16,51 @@ export function IncidentsPage() {
   const [description, setDescription] = useState('');
   const [severity, setSeverity] = useState<'low' | 'medium' | 'high' | 'critical'>('high');
   const [recoveringId, setRecoveringId] = useState<string | null>(null);
+  const [autoSolve, setAutoSolve] = useState<boolean>(true);
+  const [autoSolveBusy, setAutoSolveBusy] = useState(false);
+  const [dbModalIncident, setDbModalIncident] = useState<IncidentItem | null>(null);
+  const [dbModalError, setDbModalError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   async function load() {
-    const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : '';
-    const data = await apiFetch<IncidentItem[]>(`/api/incidents${qs}`);
-    setIncidents(data);
+    try {
+      setError(null);
+      const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : '';
+      const [data, autoRes] = await Promise.all([
+        apiFetch<IncidentItem[]>(`/api/incidents${qs}`),
+        apiFetch<{ enabled: boolean }>('/api/incidents/auto-solve').catch(() => null),
+      ]);
+      setIncidents(data);
+      if (autoRes) setAutoSolve(autoRes.enabled);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load incidents');
+    }
+  }
+
+  async function toggleAutoSolve() {
+    setAutoSolveBusy(true);
+    setError(null);
+    try {
+      const res = await apiFetch<{ enabled: boolean }>('/api/incidents/auto-solve', {
+        method: 'PUT',
+        body: JSON.stringify({ enabled: !autoSolve }),
+      });
+      setAutoSolve(res.enabled);
+      setFeedback(`Auto-Solve with AI turned ${res.enabled ? 'ON' : 'OFF'}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to toggle Auto-Solve');
+    } finally {
+      setAutoSolveBusy(false);
+    }
   }
 
   useEffect(() => {
     load();
+    const timer = setInterval(() => {
+      load();
+    }, 8000);
+    return () => clearInterval(timer);
   }, [statusFilter]);
 
   async function handleCreate(e: React.FormEvent) {
@@ -47,25 +82,51 @@ export function IncidentsPage() {
     await load();
   }
 
-  async function handleRecover(inc: IncidentItem) {
+  async function executeRecover(inc: IncidentItem, developerPassword?: string) {
     setRecoveringId(inc.id);
     setError(null);
     setFeedback(null);
+    setDbModalError(null);
     try {
+      const body = developerPassword
+        ? JSON.stringify({ developer_password: developerPassword, developer_concern_acknowledged: true })
+        : undefined;
       const res = await apiFetch<{
         incident_status: string;
         recovery?: { action_key: string; status: string } | null;
         verification?: { status: string; outcome: string } | null;
-      }>(`/api/incidents/${inc.id}/recover`, { method: 'POST' });
+      }>(`/api/incidents/${inc.id}/recover`, { method: 'POST', body });
       const act = res.recovery ? `${res.recovery.action_key} (${res.recovery.status})` : 'checked';
       const ver = res.verification ? `Verification: ${res.verification.status}` : '';
       setFeedback(`${inc.incident_code}: ${act}. ${ver}`.trim());
+      setDbModalIncident(null);
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : `Recovery failed for ${inc.incident_code}`);
+      if (err instanceof ApiError && err.code === 'developer_password_required') {
+        if (developerPassword) {
+          setDbModalError(err.message);
+        } else {
+          setDbModalIncident(inc);
+        }
+      } else {
+        setError(err instanceof Error ? err.message : `Recovery failed for ${inc.incident_code}`);
+      }
     } finally {
       setRecoveringId(null);
     }
+  }
+
+  function handleRecover(inc: IncidentItem) {
+    const isDb =
+      inc.affected_services.includes('demo-postgres') ||
+      inc.title.toLowerCase().includes('postgresql') ||
+      inc.title.toLowerCase().includes('database');
+    if (isDb) {
+      setDbModalError(null);
+      setDbModalIncident(inc);
+      return;
+    }
+    void executeRecover(inc);
   }
 
   const filtered = incidents.filter(
@@ -81,12 +142,26 @@ export function IncidentsPage() {
           <h1 className="text-xl font-semibold text-white">Incidents</h1>
           <p className="text-xs text-slate-400">Full lifecycle: Detected → Investigating → Root Cause → Approval → Recovery → Verifying → Resolved</p>
         </div>
-        <button
-          onClick={() => setShowCreate(!showCreate)}
-          className="flex items-center gap-1.5 rounded bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500"
-        >
-          <Plus className="h-3.5 w-3.5" /> New Incident
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={toggleAutoSolve}
+            disabled={autoSolveBusy}
+            className={`flex items-center gap-1.5 rounded border px-3 py-1.5 text-xs font-medium transition-colors ${
+              autoSolve
+                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                : 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
+            }`}
+          >
+            <Bot className="h-3.5 w-3.5" />
+            Auto-Solve with AI: {autoSolve ? 'ON' : 'OFF'}
+          </button>
+          <button
+            onClick={() => setShowCreate(!showCreate)}
+            className="flex items-center gap-1.5 rounded bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500"
+          >
+            <Plus className="h-3.5 w-3.5" /> New Incident
+          </button>
+        </div>
       </div>
 
       {showCreate && (
@@ -201,6 +276,19 @@ export function IncidentsPage() {
           </table>
         </div>
       )}
+      <DbRecoveryModal
+        open={Boolean(dbModalIncident)}
+        title={dbModalIncident ? `Developer Consent Required — ${dbModalIncident.incident_code}` : undefined}
+        busy={Boolean(dbModalIncident && recoveringId === dbModalIncident.id)}
+        error={dbModalError}
+        onCancel={() => {
+          setDbModalIncident(null);
+          setDbModalError(null);
+        }}
+        onConfirm={async (pwd) => {
+          if (dbModalIncident) await executeRecover(dbModalIncident, pwd);
+        }}
+      />
     </div>
   );
 }

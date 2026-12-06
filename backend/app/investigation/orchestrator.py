@@ -32,7 +32,9 @@ from app.monitoring.collector import check_services_health, fetch_live_metrics_s
 from app.recovery.engine import (
     decide_recovery_approval,
     execute_approved_recovery,
+    is_database_recovery,
     propose_recovery_action,
+    verify_developer_db_password,
 )
 from app.reports.generator import refresh_all_incident_reports
 from app.schemas.incidents import (
@@ -213,21 +215,45 @@ def _select_grounded_recovery_action(
     node_status = {n.get("slug"): n.get("status") for n in nodes}
     alerts = bundle.get("alerts") or []
 
-    demo_api_down = node_status.get("demo-api") == "down" or any(
-        a.get("metric_name") in ("DemoApiTargetDown", "prometheus_target_up")
-        or (
+    demo_api_st = node_status.get("demo-api")
+    demo_worker_st = node_status.get("demo-worker")
+    demo_pg_st = node_status.get("demo-postgres")
+
+    # Trust live service probe status when available; fall back to alert signals only if live status is absent/unknown.
+    demo_api_down = (demo_api_st == "down") or (
+        demo_api_st in (None, "unknown")
+        and any(
+            a.get("metric_name") in ("DemoApiTargetDown", "prometheus_target_up")
+            or (
+                a.get("metric_name") == "service_health_status"
+                and a.get("observed_value") == 0.0
+                and "demo-api" in (a.get("message", "")).lower()
+            )
+            for a in alerts
+        )
+    )
+    demo_worker_down = (demo_worker_st == "down") or (
+        demo_worker_st in (None, "unknown")
+        and any(
             a.get("metric_name") == "service_health_status"
             and a.get("observed_value") == 0.0
-            and "demo-api" in (a.get("message", "")).lower()
+            and "demo-worker" in (a.get("message", "")).lower()
+            for a in alerts
         )
-        for a in alerts
     )
-    demo_worker_down = node_status.get("demo-worker") == "down" or any(
-        a.get("metric_name") == "service_health_status"
-        and a.get("observed_value") == 0.0
-        and "demo-worker" in (a.get("message", "")).lower()
-        for a in alerts
+    demo_postgres_down = (demo_pg_st == "down") or (
+        demo_pg_st in (None, "unknown")
+        and any(
+            a.get("metric_name") == "service_health_status"
+            and a.get("observed_value") == 0.0
+            and "demo-postgres" in (a.get("message", "")).lower()
+            for a in alerts
+        )
     )
+
+    if demo_postgres_down and "recycle_demo_db_connections" in allowed_action_keys:
+        if llm_action in (None, "restore_demo_config", "disable_faulty_feature_flag", "run_demo_health_check", "revert_seeded_config_change", "restart_demo_api"):
+            return "recycle_demo_db_connections"
 
     if demo_api_down and "restart_demo_api" in allowed_action_keys:
         if llm_action in (None, "restore_demo_config", "disable_faulty_feature_flag", "run_demo_health_check", "revert_seeded_config_change"):
@@ -241,8 +267,11 @@ def _select_grounded_recovery_action(
         return llm_action
 
     origin_slug = (bundle.get("backtracking", {}).get("suspected_origin") or {}).get("service_slug")
+    affected = set(bundle.get("affected_services") or [])
     if origin_slug == "demo-worker" and "restart_demo_worker" in allowed_action_keys:
         return "restart_demo_worker"
+    if (origin_slug == "demo-postgres" or "demo-postgres" in affected) and "recycle_demo_db_connections" in allowed_action_keys:
+        return "recycle_demo_db_connections"
     return "restore_demo_config"
 
 
@@ -844,6 +873,8 @@ async def ai_recover_incident(
     incident: Incident,
     user: User | None = None,
     auto_triggered: bool = False,
+    developer_password: str | None = None,
+    developer_concern_acknowledged: bool = False,
 ) -> dict[str, Any]:
     """Fast end-to-end AI recovery: triage live state, execute allowlisted fix, verify, and record root cause."""
     if incident.status == "resolved":
@@ -859,9 +890,12 @@ async def ai_recover_incident(
     svc_status = {s.slug: s.status for s in services}
     demo_api_down = svc_status.get("demo-api") == "down"
     demo_worker_down = svc_status.get("demo-worker") == "down"
+    demo_postgres_down = svc_status.get("demo-postgres") == "down"
 
     alerts_res = await db.execute(
-        select(Alert).where(Alert.incident_id == incident.id).order_by(Alert.detected_at.asc())
+        select(Alert)
+        .where(Alert.incident_id == incident.id, Alert.status == "firing")
+        .order_by(Alert.detected_at.asc())
     )
     alerts = [
         {
@@ -877,7 +911,7 @@ async def ai_recover_incident(
     actions_by_key = {a.action_key: a for a in actions_res.scalars().all()}
 
     target_action_key = _select_grounded_recovery_action(
-        {"backtracking": backtracking, "alerts": alerts},
+        {"backtracking": backtracking, "alerts": alerts, "affected_services": incident.affected_services or []},
         None,
         set(actions_by_key.keys()),
     )
@@ -993,7 +1027,7 @@ async def ai_recover_incident(
     # Reuse an active pending/approved execution only if it is compatible with live container state
     execution: RecoveryExecution | None = None
     if latest_rec and latest_rec.status in ("pending_approval", "approved"):
-        if demo_api_down and latest_rec.action_key in (
+        if (demo_api_down or demo_postgres_down) and latest_rec.action_key in (
             "restore_demo_config",
             "disable_faulty_feature_flag",
             "run_demo_health_check",
@@ -1016,6 +1050,43 @@ async def ai_recover_incident(
                 rationale=incident.root_cause_summary or f"AI recovery selected '{act_obj.action_key}' from live telemetry.",
                 expected_impact=act_obj.description,
             )
+
+    requires_db_auth = bool(
+        execution and is_database_recovery(execution.action_key, execution.target_service)
+    )
+    if requires_db_auth:
+        if auto_triggered:
+            incident.status = "awaiting_approval"
+            db.add(
+                IncidentEvent(
+                    incident_id=incident.id,
+                    event_type="developer_consent_required",
+                    actor="auto_heal_engine",
+                    summary="Database recovery requires developer consent and password before execution.",
+                    details={"action_key": execution.action_key, "target_service": execution.target_service},
+                )
+            )
+            await db.flush()
+            return {
+                "incident_id": incident.id,
+                "incident_code": incident.incident_code,
+                "incident_status": incident.status,
+                "verification_status": incident.verification_status,
+                "requires_developer_password": True,
+                "root_cause_summary": incident.root_cause_summary,
+                "recovery": {
+                    "id": execution.id,
+                    "action_key": execution.action_key,
+                    "target_service": execution.target_service,
+                    "status": execution.status,
+                    "error_message": execution.error_message,
+                },
+                "verification": None,
+            }
+        verify_developer_db_password(
+            developer_password,
+            developer_concern_acknowledged=developer_concern_acknowledged or (developer_password is not None),
+        )
 
     if execution and execution.status == "pending_approval":
         if user is not None:
@@ -1048,7 +1119,42 @@ async def ai_recover_incident(
             workspace_id=workspace.id,
             executor_user=user,
             system_actor=None if user else "auto_heal_engine",
+            developer_password=developer_password,
+            developer_concern_acknowledged=developer_concern_acknowledged or (developer_password is not None),
         )
+
+        # If a downstream container (e.g. demo-api) is still down after DB recovery, recover it too
+        if execution.status == "executed":
+            post_services = await check_services_health(db, workspace.id)
+            post_status = {s.slug: s.status for s in post_services}
+            if post_status.get("demo-api") == "down" and "restart_demo_api" in actions_by_key:
+                api_exec = await propose_recovery_action(
+                    db,
+                    workspace_id=workspace.id,
+                    incident_id=incident.id,
+                    action_key="restart_demo_api",
+                    target_service="demo-api",
+                    proposed_by=actor,
+                    rationale="Restarting demo-api after database recovery.",
+                    expected_impact=actions_by_key["restart_demo_api"].description,
+                )
+                if user is not None:
+                    api_exec = await decide_recovery_approval(
+                        db,
+                        execution_id=api_exec.id,
+                        workspace_id=workspace.id,
+                        approver=user,
+                        decision="approved",
+                        comment="Approved follow-up API restart",
+                    )
+                if api_exec.status == "approved":
+                    execution = await execute_approved_recovery(
+                        db,
+                        execution_id=api_exec.id,
+                        workspace_id=workspace.id,
+                        executor_user=user,
+                        system_actor=None if user else "auto_heal_engine",
+                    )
 
     verification = await verify_incident_recovery(
         db,

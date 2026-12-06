@@ -1,5 +1,17 @@
 const API_BASE = ((import.meta.env.VITE_API_BASE_URL as string | undefined) || '').replace(/\/+$/, '');
 
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 export function getToken(): string | null {
   return localStorage.getItem('sentinel_token');
 }
@@ -22,13 +34,15 @@ export async function apiFetch<T>(path: string, options: RequestInit = {}): Prom
   const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
+    let code: string | undefined;
     try {
       const body = await res.json();
       detail = body.detail || body.error || detail;
+      code = body.error;
     } catch {
       // ignore non-json error body
     }
-    throw new Error(detail);
+    throw new ApiError(detail, res.status, code);
   }
   return res.json() as Promise<T>;
 }

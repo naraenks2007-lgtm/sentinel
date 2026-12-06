@@ -209,3 +209,155 @@ async def test_one_click_ai_recover_endpoint(client, operator_headers):
         assert body["recovery"]["status"] == "executed"
         assert body["verification"]["status"] == "VERIFIED"
         assert body["incident_status"] == "resolved"
+
+
+async def test_demo_postgres_down_selection_and_verification_failure(client, operator_headers):
+    from app.investigation.orchestrator import _select_grounded_recovery_action
+
+    pg_down_bundle = {
+        "backtracking": {
+            "graph": {"nodes": [{"slug": "demo-api", "status": "healthy"}, {"slug": "demo-postgres", "status": "down"}]},
+            "suspected_origin": {"service_slug": "demo-postgres"},
+        },
+        "alerts": [
+            {
+                "metric_name": "service_health_status",
+                "observed_value": 0.0,
+                "message": "Service 'demo-postgres' reported status 'down' during health probe.",
+            }
+        ],
+    }
+    assert (
+        _select_grounded_recovery_action(
+            pg_down_bundle, "restore_demo_config", {"restore_demo_config", "recycle_demo_db_connections"}
+        )
+        == "recycle_demo_db_connections"
+    )
+
+    # Even with a stale firing demo-api alert, live healthy demo-api + down demo-postgres must pick DB recovery
+    stale_api_alert_bundle = {
+        "backtracking": {
+            "graph": {"nodes": [{"slug": "demo-api", "status": "healthy"}, {"slug": "demo-postgres", "status": "down"}]},
+            "suspected_origin": {"service_slug": "demo-postgres"},
+        },
+        "alerts": [
+            {"metric_name": "service_health_status", "observed_value": 0.0, "message": "Service 'demo-api' reported status 'down' during health probe."},
+            {"metric_name": "service_health_status", "observed_value": 0.0, "message": "Service 'demo-postgres' reported status 'down' during health probe."},
+        ],
+    }
+    assert (
+        _select_grounded_recovery_action(
+            stale_api_alert_bundle,
+            None,
+            {"restore_demo_config", "restart_demo_api", "recycle_demo_db_connections"},
+        )
+        == "recycle_demo_db_connections"
+    )
+
+    inc = await client.post(
+        "/api/incidents",
+        headers=operator_headers,
+        json={
+            "title": "Demo PostgreSQL stopped",
+            "description": "TCP 5432 unreachable",
+            "severity": "critical",
+            "primary_service_slug": "demo-postgres",
+            "affected_services": ["demo-postgres"],
+            "provenance": "real",
+        },
+    )
+    inc_id = inc.json()["id"]
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.route(host="testserver").pass_through()
+        mock.get("http://localhost:8001/health").mock(
+            return_value=httpx.Response(200, json={"status": "healthy", "active_faults": {}})
+        )
+        # /health/db fails (503) because demo-postgres container is down
+        mock.get("http://localhost:8001/health/db").mock(
+            return_value=httpx.Response(503, json={"status": "down"})
+        )
+        mock.get("http://localhost:8002/health").mock(return_value=httpx.Response(200, json={"status": "healthy"}))
+        mock.get("http://localhost:8474/version").mock(return_value=httpx.Response(200))
+        mock.get("http://localhost:8474/proxies/demo_api/toxics").mock(return_value=httpx.Response(200, json=[]))
+        mock.get("http://localhost:9090/-/ready").mock(return_value=httpx.Response(503))
+        mock.get("http://localhost:3100/ready").mock(return_value=httpx.Response(503))
+        mock.get("http://localhost:3200/ready").mock(return_value=httpx.Response(503))
+
+        ver = await client.post(f"/api/incidents/{inc_id}/verify", headers=operator_headers)
+        assert ver.status_code == 200
+        assert ver.json()["status"] == "FAILED"
+        assert ver.json()["outcome"] == "failed"
+
+
+async def test_db_password_1234_auto_solve_toggle_and_notifications(client, operator_headers, monkeypatch):
+    monkeypatch.setenv("DB_RECOVERY_PASSWORD_ENABLED", "true")
+    from app.core.config import get_settings
+    get_settings.cache_clear()
+
+    try:
+        # 1. Auto-solve toggle GET / PUT
+        t_get = await client.get("/api/incidents/auto-solve", headers=operator_headers)
+        assert t_get.status_code == 200
+        t_on = await client.put("/api/incidents/auto-solve", headers=operator_headers, json={"enabled": True})
+        assert t_on.status_code == 200 and t_on.json()["enabled"] is True
+        t_off = await client.put("/api/incidents/auto-solve", headers=operator_headers, json={"enabled": False})
+        assert t_off.status_code == 200 and t_off.json()["enabled"] is False
+
+        # 2. DB incident requires developer consent + password 1234
+        db_inc = await client.post(
+            "/api/incidents",
+            headers=operator_headers,
+            json={
+                "title": "Demo PostgreSQL connection error",
+                "description": "demo-postgres unreachable",
+                "severity": "critical",
+                "primary_service_slug": "demo-postgres",
+                "affected_services": ["demo-postgres"],
+                "provenance": "real",
+            },
+        )
+        db_inc_id = db_inc.json()["id"]
+
+        # Notifications include the open DB incident
+        notif = await client.get("/api/notifications", headers=operator_headers)
+        assert notif.status_code == 200
+        assert any(n["incident_id"] == db_inc_id and n["requires_developer_password"] is True for n in notif.json()["notifications"])
+
+        with respx.mock(assert_all_called=False) as mock:
+            mock.route(host="testserver").pass_through()
+            mock.get("http://localhost:8001/health").mock(return_value=httpx.Response(200, json={"status": "healthy", "active_faults": {}}))
+            mock.get("http://localhost:8001/health/db").mock(return_value=httpx.Response(200, json={"status": "healthy"}))
+            mock.post("http://localhost:8001/_internal/control/reset").mock(return_value=httpx.Response(200, json={"status": "restored"}))
+            mock.get("http://localhost:8002/health").mock(return_value=httpx.Response(200, json={"status": "healthy"}))
+            mock.get("http://localhost:8474/version").mock(return_value=httpx.Response(200))
+            mock.get("http://localhost:8474/proxies/demo_api/toxics").mock(return_value=httpx.Response(200, json=[]))
+            mock.get("http://localhost:9090/-/ready").mock(return_value=httpx.Response(503))
+            mock.get("http://localhost:3100/ready").mock(return_value=httpx.Response(503))
+            mock.get("http://localhost:3200/ready").mock(return_value=httpx.Response(503))
+
+            # Missing password -> 403 developer_password_required
+            no_pw = await client.post(f"/api/incidents/{db_inc_id}/recover", headers=operator_headers)
+            assert no_pw.status_code == 403
+            assert no_pw.json()["error"] == "developer_password_required"
+
+            # Wrong password -> 403
+            bad_pw = await client.post(
+                f"/api/incidents/{db_inc_id}/recover",
+                headers=operator_headers,
+                json={"developer_password": "wrong", "developer_concern_acknowledged": True},
+            )
+            assert bad_pw.status_code == 403
+
+            # Correct password 1234 + consent -> succeeds
+            ok_pw = await client.post(
+                f"/api/incidents/{db_inc_id}/recover",
+                headers=operator_headers,
+                json={"developer_password": "1234", "developer_concern_acknowledged": True},
+            )
+            assert ok_pw.status_code == 200
+            assert ok_pw.json()["recovery"]["status"] == "executed"
+            assert ok_pw.json()["incident_status"] == "resolved"
+    finally:
+        monkeypatch.setenv("DB_RECOVERY_PASSWORD_ENABLED", "false")
+        get_settings.cache_clear()

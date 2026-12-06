@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { BrainCircuit, CheckCircle2, Play, ShieldCheck, Wrench } from 'lucide-react';
+import { DbRecoveryModal } from '../components/DbRecoveryModal';
 import { EmptyState } from '../components/EmptyState';
 import { StatusBadge } from '../components/StatusBadge';
-import { apiFetch } from '../services/api';
+import { ApiError, apiFetch } from '../services/api';
 import type { IncidentItem } from '../types/sentinel';
 
 interface Finding {
@@ -39,6 +40,8 @@ export function InvestigationPage() {
   const [running, setRunning] = useState(false);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [actionErr, setActionErr] = useState<string | null>(null);
+  const [dbPromptOpen, setDbPromptOpen] = useState(false);
+  const [dbModalError, setDbModalError] = useState<string | null>(null);
 
   async function loadIncidentInvestigation(incId: string) {
     const [f, h, d] = await Promise.all([
@@ -115,25 +118,49 @@ export function InvestigationPage() {
     }
   }
 
-  async function handleAiRecover() {
+  async function executeAiRecover(developerPassword?: string) {
     if (!selectedId) return;
     setRunning(true);
     setActionErr(null);
     setActionMsg(null);
+    setDbModalError(null);
     try {
+      const body = developerPassword
+        ? JSON.stringify({ developer_password: developerPassword, developer_concern_acknowledged: true })
+        : undefined;
       const res = await apiFetch<{
         recovery?: { action_key: string; status: string } | null;
         verification?: { status: string; outcome: string } | null;
-      }>(`/api/incidents/${selectedId}/recover`, { method: 'POST' });
+      }>(`/api/incidents/${selectedId}/recover`, { method: 'POST', body });
       const act = res.recovery ? `${res.recovery.action_key} (${res.recovery.status})` : 'no action';
       const ver = res.verification ? `Verification ${res.verification.status} (${res.verification.outcome})` : '';
       setActionMsg(`AI Recovery: ${act}. ${ver}`.trim());
+      setDbPromptOpen(false);
       await loadIncidentInvestigation(selectedId);
     } catch (err) {
-      setActionErr(err instanceof Error ? err.message : 'AI recovery failed');
+      if (err instanceof ApiError && err.code === 'developer_password_required') {
+        if (developerPassword) setDbModalError(err.message);
+        else setDbPromptOpen(true);
+      } else {
+        setActionErr(err instanceof Error ? err.message : 'AI recovery failed');
+      }
     } finally {
       setRunning(false);
     }
+  }
+
+  function handleAiRecover() {
+    const selectedInc = incidents.find((i) => i.id === selectedId);
+    const isDb =
+      selectedInc?.affected_services.includes('demo-postgres') ||
+      selectedInc?.title.toLowerCase().includes('postgresql') ||
+      selectedInc?.title.toLowerCase().includes('database');
+    if (isDb) {
+      setDbModalError(null);
+      setDbPromptOpen(true);
+      return;
+    }
+    void executeAiRecover();
   }
 
   return (
@@ -286,6 +313,18 @@ export function InvestigationPage() {
           )}
         </>
       )}
+      <DbRecoveryModal
+        open={dbPromptOpen}
+        busy={running}
+        error={dbModalError}
+        onCancel={() => {
+          setDbPromptOpen(false);
+          setDbModalError(null);
+        }}
+        onConfirm={async (pwd) => {
+          await executeAiRecover(pwd);
+        }}
+      />
     </div>
   );
 }

@@ -7,6 +7,7 @@ import { StatusBadge } from '../components/StatusBadge';
 import { AuthProvider } from '../contexts/AuthContext';
 import { CopilotPage } from '../pages/CopilotPage';
 import { FaultLabPage } from '../pages/FaultLabPage';
+import { IncidentsPage } from '../pages/IncidentsPage';
 import { LoginPage } from '../pages/LoginPage';
 import { MonitoringPage } from '../pages/MonitoringPage';
 import { RecoveryPage } from '../pages/RecoveryPage';
@@ -206,5 +207,50 @@ describe('Project Sentinel Frontend Components & Pages', () => {
     await waitFor(() => {
       expect(screen.getByText('Monitoring Unavailable')).toBeInTheDocument();
     });
+  });
+
+  it('renders IncidentsPage Auto-Solve toggle and DB developer password modal', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        if (url.includes('/api/incidents/auto-solve')) {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve({ enabled: true }) });
+        }
+        if (url.includes('/api/incidents')) {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve([
+                {
+                  id: 'inc-db-1',
+                  incident_code: 'INC-099',
+                  title: 'Demo PostgreSQL Database down',
+                  description: 'TCP 5432 failed',
+                  severity: 'critical',
+                  status: 'detected',
+                  affected_services: ['demo-postgres'],
+                  provenance: 'real',
+                  first_observed_at: new Date().toISOString(),
+                },
+              ]),
+          });
+        }
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+      })
+    );
+
+    render(
+      <MemoryRouter>
+        <IncidentsPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/Auto-Solve with AI: ON/i)).toBeInTheDocument();
+      expect(screen.getByText('INC-099')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Recover/i }));
+    expect(screen.getByText(/Developer Consent Required/i)).toBeInTheDocument();
   });
 });

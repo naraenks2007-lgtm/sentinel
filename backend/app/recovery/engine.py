@@ -16,7 +16,7 @@ from app.models.assistant import FaultExperiment
 from app.models.core import AuditLog, User
 from app.models.incidents import Incident, IncidentEvent
 from app.models.recovery import ApprovalRecord, RecoveryExecution, RemediationAction
-from app.monitoring.collector import check_services_health
+from app.monitoring.collector import _tcp_probe, check_services_health
 from app.reports.generator import refresh_all_incident_reports
 
 logger = logging.getLogger(__name__)
@@ -25,7 +25,31 @@ ALLOWED_DEMO_TARGETS = {"demo-api", "demo-worker", "demo-postgres", "toxiproxy-g
 CONTAINER_NAME_BY_TARGET = {
     "demo-api": "sentinel-demo-api",
     "demo-worker": "sentinel-demo-worker",
+    "demo-postgres": "sentinel-demo-postgres",
 }
+
+
+def is_database_recovery(action_key: str, target_service: str) -> bool:
+    """Return True when a remediation targets the PostgreSQL database."""
+    return target_service == "demo-postgres" or action_key == "recycle_demo_db_connections"
+
+
+def verify_developer_db_password(
+    developer_password: str | None,
+    developer_concern_acknowledged: bool = True,
+) -> None:
+    """Enforce developer concern + password (default 1234) for database error resolution."""
+    settings = get_settings()
+    if not developer_concern_acknowledged:
+        raise PolicyViolationError(
+            "Developer consent is required before resolving database errors.",
+            code="developer_password_required",
+        )
+    if not developer_password or developer_password != settings.DB_RECOVERY_PASSWORD:
+        raise PolicyViolationError(
+            "Invalid or missing developer password for database recovery.",
+            code="developer_password_required",
+        )
 
 
 def evaluate_risk_policy(action: RemediationAction) -> tuple[int, bool, str]:
@@ -277,6 +301,33 @@ async def _wait_for_service_health(
     return False
 
 
+async def _wait_for_tcp_and_db_health(
+    client: httpx.AsyncClient,
+    host: str,
+    port: int,
+    demo_api_url: str,
+    timeout_seconds: float = 15.0,
+) -> dict[str, bool]:
+    """Wait until PostgreSQL TCP socket and Demo API /health/db both report ready."""
+    deadline = asyncio.get_running_loop().time() + timeout_seconds
+    tcp_ok = False
+    db_ok = False
+    health_db_url = f"{demo_api_url.rstrip('/')}/health/db"
+    while asyncio.get_running_loop().time() < deadline:
+        if not tcp_ok:
+            tcp_ok = await _tcp_probe(host, port, timeout=1.5)
+        if tcp_ok:
+            try:
+                resp = await client.get(health_db_url, timeout=2.0)
+                if resp.status_code == 200:
+                    db_ok = True
+                    break
+            except Exception:
+                pass
+        await asyncio.sleep(0.5)
+    return {"tcp_ready": tcp_ok, "db_health_ready": db_ok}
+
+
 async def _post_demo_control(
     client: httpx.AsyncClient, url: str, headers: dict[str, str], target_label: str
 ) -> dict[str, Any]:
@@ -299,6 +350,8 @@ async def execute_approved_recovery(
     workspace_id: str,
     executor_user: User | None = None,
     system_actor: str | None = None,
+    developer_password: str | None = None,
+    developer_concern_acknowledged: bool = False,
 ) -> RecoveryExecution:
     """Execute a policy-validated recovery action with timeout, concurrency guard, and audit logging.
 
@@ -351,6 +404,17 @@ async def execute_approved_recovery(
         if not app_res.scalar_one_or_none():
             raise PolicyViolationError("Missing verified human ApprovalRecord for Level 2/3 action.")
 
+    if is_database_recovery(action.action_key, execution.target_service) and settings.DB_RECOVERY_PASSWORD_ENABLED:
+        if system_actor == "auto_heal_engine":
+            raise PolicyViolationError(
+                "Database recovery requires explicit developer consent and password.",
+                code="developer_password_required",
+            )
+        verify_developer_db_password(
+            developer_password,
+            developer_concern_acknowledged=developer_concern_acknowledged or (developer_password is not None),
+        )
+
     precheck = await _run_preconditions(action, execution.target_service)
     execution.precondition_result = precheck
     if not precheck["passed"]:
@@ -384,12 +448,38 @@ async def execute_approved_recovery(
                 output = await _post_demo_control(
                     client, f"{demo_api}/_internal/control/feature-flag/disable", headers, "demo-api"
                 )
-            elif action.action_key in ("restore_demo_config", "revert_seeded_config_change", "recycle_demo_db_connections"):
+            elif action.action_key in ("restore_demo_config", "revert_seeded_config_change"):
                 tox_cleared = await _clear_toxiproxy_toxics(client, settings.TOXIPROXY_URL)
                 output = await _post_demo_control(
                     client, f"{demo_api}/_internal/control/reset", headers, "demo-api"
                 )
                 output["toxiproxy_cleared"] = tox_cleared
+            elif action.action_key == "recycle_demo_db_connections":
+                tox_cleared = await _clear_toxiproxy_toxics(client, settings.TOXIPROXY_URL)
+                pg_restart_info: dict[str, Any] | None = None
+                if settings.ENABLE_DOCKER_RECOVERY:
+                    pg_tcp_up = await _tcp_probe(
+                        settings.DEMO_POSTGRES_HOST, settings.DEMO_POSTGRES_PORT, timeout=2.0
+                    )
+                    if not pg_tcp_up:
+                        pg_restart_info = await _restart_allowlisted_container(
+                            "sentinel-demo-postgres", action.timeout_seconds
+                        )
+                        pg_restart_info.update(
+                            await _wait_for_tcp_and_db_health(
+                                client,
+                                settings.DEMO_POSTGRES_HOST,
+                                settings.DEMO_POSTGRES_PORT,
+                                demo_api,
+                                timeout_seconds=min(15.0, float(action.timeout_seconds)),
+                            )
+                        )
+                output = await _post_demo_control(
+                    client, f"{demo_api}/_internal/control/reset", headers, "demo-api"
+                )
+                output["toxiproxy_cleared"] = tox_cleared
+                if pg_restart_info is not None:
+                    output["postgres_container_recovery"] = pg_restart_info
             elif action.action_key == "restart_demo_worker":
                 if settings.ENABLE_DOCKER_RECOVERY:
                     output = await _restart_allowlisted_container("sentinel-demo-worker", action.timeout_seconds)

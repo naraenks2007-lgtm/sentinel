@@ -38,21 +38,36 @@ export function DependencyMapPage() {
   const [incidents, setIncidents] = useState<IncidentItem[]>([]);
   const [selectedIncident, setSelectedIncident] = useState('');
   const [backtrack, setBacktrack] = useState<BacktrackResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    Promise.all([
-      apiFetch<DependencyGraph>('/api/dependencies/graph'),
-      apiFetch<IncidentItem[]>('/api/incidents'),
-    ]).then(([g, incs]) => {
+  async function loadGraph() {
+    try {
+      setError(null);
+      const [g, incs] = await Promise.all([
+        apiFetch<DependencyGraph>('/api/dependencies/graph'),
+        apiFetch<IncidentItem[]>('/api/incidents'),
+      ]);
       setGraph(g);
       setIncidents(incs);
-      if (incs.length > 0) setSelectedIncident(incs[0].id);
-    });
+      if (incs.length > 0 && !selectedIncident) setSelectedIncident(incs[0].id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load dependency map');
+    }
+  }
+
+  useEffect(() => {
+    loadGraph();
+    const timer = setInterval(() => {
+      loadGraph();
+    }, 10000);
+    return () => clearInterval(timer);
   }, []);
 
   useEffect(() => {
     if (!selectedIncident) return;
-    apiFetch<BacktrackResult>(`/api/incidents/${selectedIncident}/backtrack`).then(setBacktrack);
+    apiFetch<BacktrackResult>(`/api/incidents/${selectedIncident}/backtrack`)
+      .then(setBacktrack)
+      .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load backtracking'));
   }, [selectedIncident]);
 
   const suspectedSlug = backtrack?.suspected_origin?.service_slug;
@@ -76,6 +91,10 @@ export function DependencyMapPage() {
           </select>
         )}
       </div>
+
+      {error && (
+        <div className="rounded border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">{error}</div>
+      )}
 
       {/* SVG Topology Visualization */}
       <div className="panel-card overflow-x-auto">

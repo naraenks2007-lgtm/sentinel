@@ -18,6 +18,20 @@ class ApprovalDecisionRequest(BaseModel):
     comment: str = ""
 
 
+class ExecuteRecoveryRequest(BaseModel):
+    developer_password: str | None = None
+    developer_concern_acknowledged: bool = False
+
+
+class RecoverIncidentRequest(BaseModel):
+    developer_password: str | None = None
+    developer_concern_acknowledged: bool = False
+
+
+class AutoSolveToggleRequest(BaseModel):
+    enabled: bool
+
+
 class RemediationActionResponse(BaseModel):
     id: str
     action_key: str

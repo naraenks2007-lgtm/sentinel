@@ -4,6 +4,7 @@ import logging
 import re
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from app.core.config import get_settings
 from app.core.logging import correlation_id_var
@@ -44,8 +45,8 @@ class SentinelError(Exception):
 class PolicyViolationError(SentinelError):
     """Raised when a deterministic safety policy blocks an action."""
 
-    def __init__(self, message: str):
-        super().__init__(message=message, status_code=403, code="policy_violation")
+    def __init__(self, message: str, code: str = "policy_violation"):
+        super().__init__(message=message, status_code=403, code=code)
 
 
 class ProviderUnavailableError(SentinelError):
@@ -82,8 +83,31 @@ def register_exception_handlers(app: FastAPI) -> None:
             headers=_cors_headers_for_request(request),
         )
 
+    @app.exception_handler(OperationalError)
+    async def handle_db_operational_error(request: Request, exc: OperationalError) -> JSONResponse:
+        logger.warning("Database operational error: %s", exc)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": "database_unavailable",
+                "detail": "Sentinel PostgreSQL database is unreachable or busy. Ensure the 'postgres' container is running.",
+                "correlation_id": correlation_id_var.get("-"),
+            },
+            headers=_cors_headers_for_request(request),
+        )
+
     @app.exception_handler(Exception)
     async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+        if isinstance(exc, (ConnectionError, OSError, SQLAlchemyError)) and "postgres" in str(exc).lower():
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "database_unavailable",
+                    "detail": "Sentinel PostgreSQL database is unreachable. Ensure the 'postgres' container is running.",
+                    "correlation_id": correlation_id_var.get("-"),
+                },
+                headers=_cors_headers_for_request(request),
+            )
         logger.exception("Unhandled backend error: %s", type(exc).__name__)
         return JSONResponse(
             status_code=500,

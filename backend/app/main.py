@@ -66,28 +66,34 @@ async def _background_monitoring_loop() -> None:
                         await evaluate_and_detect_anomalies(session, ws_id)
                     await session.commit()
 
-                    if settings.AUTO_HEAL_ON_INCIDENT:
-                        for ws in workspaces:
-                            new_incs = (
-                                await session.execute(
-                                    select(Incident)
-                                    .where(
-                                        Incident.workspace_id == ws.id,
-                                        Incident.status == "detected",
-                                    )
-                                    .order_by(Incident.created_at.asc())
-                                    .limit(2)
+                    for ws in workspaces:
+                        ws_auto_heal = (
+                            ws.auto_solve_enabled
+                            if ws.auto_solve_enabled is not None
+                            else settings.AUTO_HEAL_ON_INCIDENT
+                        )
+                        if not ws_auto_heal:
+                            continue
+                        new_incs = (
+                            await session.execute(
+                                select(Incident)
+                                .where(
+                                    Incident.workspace_id == ws.id,
+                                    Incident.status == "detected",
                                 )
-                            ).scalars().all()
-                            for inc in new_incs:
-                                await ai_recover_incident(
-                                    session,
-                                    workspace=ws,
-                                    incident=inc,
-                                    user=None,
-                                    auto_triggered=True,
-                                )
-                        await session.commit()
+                                .order_by(Incident.created_at.asc())
+                                .limit(2)
+                            )
+                        ).scalars().all()
+                        for inc in new_incs:
+                            await ai_recover_incident(
+                                session,
+                                workspace=ws,
+                                incident=inc,
+                                user=None,
+                                auto_triggered=True,
+                            )
+                    await session.commit()
                 finally:
                     if is_pg:
                         with suppress(Exception):
@@ -104,6 +110,8 @@ async def lifespan(_app: FastAPI):
     """Initialize schema, seed data, and start background monitoring poller."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if conn.dialect.name == "postgresql":
+            await conn.execute(text("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS auto_solve_enabled BOOLEAN"))
     async with AsyncSessionLocal() as session:
         await ensure_seed_data(session)
         await session.commit()

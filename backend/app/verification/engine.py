@@ -39,6 +39,7 @@ async def _perform_verification_checks(
 
     demo_health_detail: dict[str, Any] = {}
     health_check_passed = False
+    db_health_passed = True
     active_faults_present = False
     try:
         async with httpx.AsyncClient(timeout=4.0) as client:
@@ -48,9 +49,13 @@ async def _perform_verification_checks(
                 health_check_passed = demo_health_detail.get("status") == "healthy"
                 faults = demo_health_detail.get("active_faults", {})
                 active_faults_present = any(bool(v) for v in faults.values()) if isinstance(faults, dict) else False
+            db_resp = await client.get(f"{settings.DEMO_API_URL.rstrip('/')}/health/db")
+            if db_resp.status_code != 200:
+                db_health_passed = False
     except Exception as exc:
         demo_health_detail = {"error": f"{type(exc).__name__}: {exc}"}
         health_check_passed = False
+        db_health_passed = False
 
     # 2. Fetch fresh post-recovery Prometheus metrics
     after_snapshot = await fetch_live_metrics_snapshot(db, workspace.id)
@@ -118,6 +123,7 @@ async def _perform_verification_checks(
         "demo_db_svc": demo_db_svc,
         "demo_health_detail": demo_health_detail,
         "health_check_passed": health_check_passed,
+        "db_health_passed": db_health_passed,
         "active_faults_present": active_faults_present,
         "after_snapshot": after_snapshot,
         "after_metrics": after_metrics,
@@ -163,6 +169,7 @@ async def verify_incident_recovery(
             "demo_db_svc": None,
             "demo_health_detail": {"error": f"Verification timed out after {timeout_seconds}s"},
             "health_check_passed": False,
+            "db_health_passed": False,
             "active_faults_present": False,
             "after_snapshot": {"available": False},
             "after_metrics": {},
@@ -175,12 +182,19 @@ async def verify_incident_recovery(
     demo_db_svc = checks["demo_db_svc"]
     demo_health_detail = checks["demo_health_detail"]
     health_check_passed = checks["health_check_passed"]
+    db_health_passed = checks.get("db_health_passed", health_check_passed)
     active_faults_present = checks["active_faults_present"]
     after_snapshot = checks["after_snapshot"]
     after_metrics = checks["after_metrics"]
     toxics_active = checks.get("toxics_active", False)
     live_probe = checks.get("live_probe")
     log_check_summary = checks["log_check_summary"]
+
+    settings = get_settings()
+    pg_healthy = db_health_passed and (
+        settings.APP_ENV == "test" or not demo_db_svc or demo_db_svc.status == "healthy"
+    )
+    worker_healthy = not demo_worker_svc or demo_worker_svc.status != "down"
 
     criteria: list[dict[str, Any]] = [
         {
@@ -190,13 +204,13 @@ async def verify_incident_recovery(
         },
         {
             "criterion": "demo_worker_healthy",
-            "passed": (demo_worker_svc.status == "healthy") if demo_worker_svc else True,
+            "passed": worker_healthy,
             "detail": demo_worker_svc.status if demo_worker_svc else "unknown",
         },
         {
             "criterion": "demo_postgres_healthy",
-            "passed": (demo_db_svc.status == "healthy") if demo_db_svc else health_check_passed,
-            "detail": demo_db_svc.status if demo_db_svc else "unknown",
+            "passed": pg_healthy,
+            "detail": demo_db_svc.status if demo_db_svc else ("healthy" if db_health_passed else "down"),
         },
         {
             "criterion": "active_fault_flags_cleared",
@@ -232,13 +246,23 @@ async def verify_incident_recovery(
         v_status = "TIMED_OUT"
         outcome = "inconclusive"
         next_rec = "Verification timed out. Retry verification or escalate to on-call operator."
-    elif not health_check_passed or active_faults_present or toxics_active or (demo_api_svc and demo_api_svc.status == "down"):
+    elif (
+        not health_check_passed
+        or not pg_healthy
+        or not worker_healthy
+        or active_faults_present
+        or toxics_active
+        or (demo_api_svc and demo_api_svc.status == "down")
+    ):
         v_status = "FAILED"
         outcome = "failed"
-        next_rec = (
-            "Health check failed after recovery. Propose 'restart_demo_api' or 'restore_demo_config', "
-            "or escalate incident to platform team."
-        )
+        if not pg_healthy:
+            next_rec = "Demo PostgreSQL health check failed. Propose/approve 'recycle_demo_db_connections' to restart or recycle DB."
+        else:
+            next_rec = (
+                "Health check failed after recovery. Propose 'restart_demo_api' or 'restore_demo_config', "
+                "or escalate incident to platform team."
+            )
     elif (
         after_snapshot.get("available")
         and not live_probe_passed

@@ -30,9 +30,12 @@ router = APIRouter(tags=["Services & Telemetry"])
 
 @router.get("/api/services", response_model=list[ServiceResponse])
 async def list_services(
+    refresh: bool = Query(default=False),
     workspace: Workspace = Depends(get_active_workspace),
     db: AsyncSession = Depends(get_db),
 ):
+    if refresh:
+        await check_services_health(db, workspace.id)
     res = await db.execute(select(Service).where(Service.workspace_id == workspace.id).order_by(Service.name))
     return [ServiceResponse.model_validate(s) for s in res.scalars().all()]
 

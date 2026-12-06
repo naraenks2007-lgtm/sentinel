@@ -9,27 +9,41 @@ export function ServicesPage() {
   const [selected, setSelected] = useState<ServiceItem | null>(null);
   const [deps, setDeps] = useState<{ upstream: unknown[]; downstream: unknown[] } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
-  async function load() {
-    setLoading(true);
+  async function load(refresh = false, showSpinner = false) {
+    if (showSpinner) setLoading(true);
+    setError(null);
     try {
-      const list = await apiFetch<ServiceItem[]>('/api/services');
+      const qs = refresh ? '?refresh=true' : '';
+      const list = await apiFetch<ServiceItem[]>(`/api/services${qs}`);
       setServices(list);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load services');
     } finally {
       setLoading(false);
     }
   }
 
   useEffect(() => {
-    load();
+    load(true, true);
+    const timer = setInterval(() => {
+      load(false, false);
+    }, 5000);
+    return () => clearInterval(timer);
   }, []);
 
   async function probeService(svc: ServiceItem) {
-    const updated = await apiFetch<ServiceItem>(`/api/services/${svc.id}/health`);
-    setServices((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
-    const d = await apiFetch<{ upstream: unknown[]; downstream: unknown[] }>(`/api/services/${svc.id}/dependencies`);
-    setSelected(updated);
-    setDeps(d);
+    setError(null);
+    try {
+      const updated = await apiFetch<ServiceItem>(`/api/services/${svc.id}/health`);
+      setServices((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      const d = await apiFetch<{ upstream: unknown[]; downstream: unknown[] }>(`/api/services/${svc.id}/dependencies`);
+      setSelected(updated);
+      setDeps(d);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Health probe failed');
+    }
   }
 
   return (
@@ -37,12 +51,21 @@ export function ServicesPage() {
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-xl font-semibold text-white">Monitored Services</h1>
-          <p className="text-xs text-slate-400">Live service registry, health probes, and dependency metadata</p>
+          <p className="text-xs text-slate-400">Live service registry, health probes, and dependency metadata (auto-refreshes every 5s)</p>
         </div>
-        <button onClick={load} className="flex items-center gap-1.5 rounded border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700">
-          <RefreshCw className="h-3.5 w-3.5" /> Reload
+        <button onClick={() => load(true, true)} className="flex items-center gap-1.5 rounded border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700">
+          <RefreshCw className="h-3.5 w-3.5" /> Probe & Reload
         </button>
       </div>
+
+      {error && (
+        <div className="flex items-center justify-between rounded border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
+          <span>{error}</span>
+          <button onClick={() => load(true, true)} className="rounded bg-rose-600 px-2.5 py-1 text-white hover:bg-rose-500">
+            Retry
+          </button>
+        </div>
+      )}
 
       {loading ? (
         <div className="text-sm text-slate-400">Loading services...</div>

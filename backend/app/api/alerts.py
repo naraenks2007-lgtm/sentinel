@@ -13,12 +13,13 @@ from app.database.seed import DEFAULT_WORKSPACE_SLUG
 from app.database.session import get_db
 from app.detection.anomaly_engine import process_alertmanager_webhook
 from app.models.core import User, Workspace
-from app.models.telemetry import Alert
+from app.models.incidents import Incident
+from app.models.telemetry import Alert, Service
 
-router = APIRouter(prefix="/api/alerts", tags=["Alerts"])
+router = APIRouter(tags=["Alerts & Notifications"])
 
 
-@router.post("/webhook")
+@router.post("/api/alerts/webhook")
 async def alertmanager_webhook(payload: dict[str, Any], db: AsyncSession = Depends(get_db)):
     """Receive Alertmanager webhook alerts and route them into Sentinel incidents."""
     ws = (await db.execute(select(Workspace).where(Workspace.slug == DEFAULT_WORKSPACE_SLUG))).scalar_one_or_none()
@@ -29,7 +30,7 @@ async def alertmanager_webhook(payload: dict[str, Any], db: AsyncSession = Depen
     return await process_alertmanager_webhook(db, ws.id, payload)
 
 
-@router.post("/ingest")
+@router.post("/api/alerts/ingest")
 async def ingest_alerts(
     payload: dict[str, Any],
     workspace: Workspace = Depends(get_active_workspace),
@@ -40,7 +41,7 @@ async def ingest_alerts(
     return await process_alertmanager_webhook(db, workspace.id, payload)
 
 
-@router.get("")
+@router.get("/api/alerts")
 async def list_alerts(
     status: str | None = None,
     workspace: Workspace = Depends(get_active_workspace),
@@ -70,7 +71,7 @@ async def list_alerts(
     ]
 
 
-@router.post("/{alert_id}/acknowledge")
+@router.post("/api/alerts/{alert_id}/acknowledge")
 async def acknowledge_alert(
     alert_id: str,
     workspace: Workspace = Depends(get_active_workspace),
@@ -87,3 +88,66 @@ async def acknowledge_alert(
     alert.acknowledged_at = datetime.now(timezone.utc)
     await db.flush()
     return {"id": alert.id, "acknowledged": True, "acknowledged_by": alert.acknowledged_by}
+
+
+@router.get("/api/notifications")
+async def list_notifications(
+    workspace: Workspace = Depends(get_active_workspace),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return active error notifications from unresolved incidents, firing alerts, and down services."""
+    incidents = (
+        await db.execute(
+            select(Incident)
+            .where(Incident.workspace_id == workspace.id, Incident.status != "resolved")
+            .order_by(desc(Incident.first_observed_at))
+            .limit(15)
+        )
+    ).scalars().all()
+
+    down_services = (
+        await db.execute(
+            select(Service).where(
+                Service.workspace_id == workspace.id,
+                Service.status.in_(["down", "degraded"]),
+            )
+        )
+    ).scalars().all()
+
+    items: list[dict[str, Any]] = []
+    for inc in incidents:
+        affected = inc.affected_services or []
+        items.append(
+            {
+                "id": f"inc:{inc.id}:{inc.status}",
+                "kind": "incident",
+                "incident_id": inc.id,
+                "incident_code": inc.incident_code,
+                "title": f"{inc.incident_code}: {inc.title}",
+                "message": inc.description,
+                "severity": inc.severity,
+                "status": inc.status,
+                "affected_services": affected,
+                "requires_developer_password": "demo-postgres" in affected,
+                "created_at": inc.first_observed_at.isoformat(),
+            }
+        )
+
+    for svc in down_services:
+        items.append(
+            {
+                "id": f"svc:{svc.id}:{svc.status}",
+                "kind": "service_outage",
+                "incident_id": None,
+                "incident_code": None,
+                "title": f"Service '{svc.slug}' is {svc.status.upper()}",
+                "message": f"{svc.name} ({svc.slug}) reported status '{svc.status}'.",
+                "severity": "critical" if svc.status == "down" else "high",
+                "status": svc.status,
+                "affected_services": [svc.slug],
+                "requires_developer_password": svc.slug == "demo-postgres",
+                "created_at": (svc.last_checked_at or svc.updated_at).isoformat(),
+            }
+        )
+
+    return {"count": len(items), "notifications": items}

@@ -76,13 +76,15 @@ class Settings(BaseSettings):
     TOXIPROXY_URL: str = "http://localhost:8474"
     ENABLE_DOCKER_RECOVERY: bool = False
     DOCKER_PROXY_URL: str | None = None
-    DOCKER_ALLOWED_CONTAINERS: str = "sentinel-demo-api,sentinel-demo-worker"
+    DOCKER_ALLOWED_CONTAINERS: str = "sentinel-demo-api,sentinel-demo-worker,sentinel-demo-postgres"
 
     # Monitoring & Recovery Policy
     AUTO_POLLING_ENABLED: bool = True
     AUTO_POLLING_INTERVAL_SECONDS: int = 15
     ALLOW_LEVEL2_AUTO_RECOVERY: bool = False
     AUTO_HEAL_ON_INCIDENT: bool = False
+    DB_RECOVERY_PASSWORD: str = "1234"
+    DB_RECOVERY_PASSWORD_ENABLED: bool = True
 
     # Storage
     REPORTS_DIR: str = "generated_reports"

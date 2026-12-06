@@ -2,16 +2,17 @@
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_active_workspace
+from app.core.config import get_settings
 from app.core.security import require_role
 from app.database.session import get_db
 from app.investigation.dependency_graph import backtrack_incident_dependencies
 from app.investigation.orchestrator import ai_recover_incident, run_multi_agent_investigation
-from app.models.core import User, Workspace
+from app.models.core import AuditLog, User, Workspace
 from app.models.incidents import (
     AgentFinding,
     EvidenceReference,
@@ -28,10 +29,49 @@ from app.schemas.incidents import (
     IncidentResponse,
     IncidentUpdateRequest,
 )
-from app.schemas.recovery import VerificationResultResponse
+from app.schemas.recovery import (
+    AutoSolveToggleRequest,
+    RecoverIncidentRequest,
+    VerificationResultResponse,
+)
 from app.verification.engine import verify_incident_recovery
 
 router = APIRouter(prefix="/api/incidents", tags=["Incidents & Investigation"])
+
+
+@router.get("/auto-solve")
+async def get_auto_solve_setting(workspace: Workspace = Depends(get_active_workspace)):
+    settings = get_settings()
+    enabled = (
+        workspace.auto_solve_enabled
+        if workspace.auto_solve_enabled is not None
+        else settings.AUTO_HEAL_ON_INCIDENT
+    )
+    return {"enabled": enabled}
+
+
+@router.put("/auto-solve")
+async def set_auto_solve_setting(
+    payload: AutoSolveToggleRequest,
+    workspace: Workspace = Depends(get_active_workspace),
+    user: User = Depends(require_role("operator")),
+    db: AsyncSession = Depends(get_db),
+):
+    workspace.auto_solve_enabled = payload.enabled
+    db.add(
+        AuditLog(
+            workspace_id=workspace.id,
+            actor_id=user.id,
+            actor_type="user",
+            action="incidents.auto_solve_toggle",
+            resource_type="workspace",
+            resource_id=workspace.id,
+            outcome="success",
+            details={"enabled": payload.enabled},
+        )
+    )
+    await db.flush()
+    return {"enabled": workspace.auto_solve_enabled}
 
 
 @router.get("", response_model=list[IncidentResponse])
@@ -318,6 +358,7 @@ async def investigate_incident(
 @router.post("/{incident_id}/recover")
 async def recover_incident_with_ai(
     incident_id: str,
+    payload: RecoverIncidentRequest | None = Body(default=None),
     workspace: Workspace = Depends(get_active_workspace),
     user: User = Depends(require_role("operator")),
     db: AsyncSession = Depends(get_db),
@@ -329,7 +370,15 @@ async def recover_incident_with_ai(
     incident = res.scalar_one_or_none()
     if not incident:
         raise HTTPException(status_code=404, detail="Incident not found")
-    return await ai_recover_incident(db, workspace=workspace, incident=incident, user=user, auto_triggered=False)
+    return await ai_recover_incident(
+        db,
+        workspace=workspace,
+        incident=incident,
+        user=user,
+        auto_triggered=False,
+        developer_password=payload.developer_password if payload else None,
+        developer_concern_acknowledged=payload.developer_concern_acknowledged if payload else False,
+    )
 
 
 @router.get("/{incident_id}/findings")

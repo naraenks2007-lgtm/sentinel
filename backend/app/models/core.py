@@ -38,6 +38,7 @@ class Workspace(Base, TimestampMixin):
     description: Mapped[str] = mapped_column(Text, default="", nullable=False)
     environment: Mapped[str] = mapped_column(String(32), default="demo", nullable=False)
     hindsight_bank_id: Mapped[str] = mapped_column(String(120), default="sentinel-default", nullable=False)
+    auto_solve_enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
 

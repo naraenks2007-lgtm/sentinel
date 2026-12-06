@@ -237,6 +237,20 @@ services:
     networks:
       - sentinel-net
 
+  nginx-lb:
+    image: nginx:1.27-alpine
+    container_name: sentinel-nginx-lb
+    restart: unless-stopped
+    volumes:
+      - ./infrastructure/nginx/load-balancer.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "8080:80"
+    depends_on:
+      - sentinel-frontend
+      - sentinel-backend
+    networks:
+      - sentinel-net
+
 volumes:
   sentinel_pg_data:
   demo_pg_data:

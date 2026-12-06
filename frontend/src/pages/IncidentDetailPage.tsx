@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { BrainCircuit, Check, CheckCircle2, FileText, RotateCcw, ShieldAlert, Wrench, XCircle } from 'lucide-react';
+import { DbRecoveryModal } from '../components/DbRecoveryModal';
 import { StatusBadge } from '../components/StatusBadge';
-import { apiFetch } from '../services/api';
+import { ApiError, apiFetch } from '../services/api';
 import type { IncidentItem } from '../types/sentinel';
 
 interface IncidentDetailPayload {
@@ -60,6 +61,8 @@ export function IncidentDetailPage() {
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [dbPromptMode, setDbPromptMode] = useState<{ type: 'recover' | 'execute'; execId?: string } | null>(null);
+  const [dbModalError, setDbModalError] = useState<string | null>(null);
 
   async function load() {
     if (!id) return;
@@ -134,12 +137,39 @@ export function IncidentDetailPage() {
     });
   }
 
-  async function handleExecute(execId: string) {
-    await runAction(async () => {
-      await apiFetch(`/api/recovery/${execId}/execute`, { method: 'POST' });
+  async function executeApproved(execId: string, developerPassword?: string) {
+    setBusy(true);
+    setError(null);
+    setFeedback(null);
+    setDbModalError(null);
+    try {
+      const body = developerPassword
+        ? JSON.stringify({ developer_password: developerPassword, developer_concern_acknowledged: true })
+        : undefined;
+      await apiFetch(`/api/recovery/${execId}/execute`, { method: 'POST', body });
       setFeedback('Recovery executed. Run independent verification to confirm service recovery.');
+      setDbPromptMode(null);
       await load();
-    });
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'developer_password_required') {
+        if (developerPassword) setDbModalError(err.message);
+        else setDbPromptMode({ type: 'execute', execId });
+      } else {
+        setError(err instanceof Error ? err.message : 'Operation failed');
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleExecute(execId: string) {
+    const rec = detail?.recoveries.find((r) => r.id === execId);
+    if (rec && (rec.target_service === 'demo-postgres' || rec.action_key === 'recycle_demo_db_connections')) {
+      setDbModalError(null);
+      setDbPromptMode({ type: 'execute', execId });
+      return;
+    }
+    void executeApproved(execId);
   }
 
   async function handleVerify(execId?: string) {
@@ -152,19 +182,49 @@ export function IncidentDetailPage() {
     });
   }
 
-  async function handleAiRecover() {
+  async function executeAiRecover(developerPassword?: string) {
     if (!id) return;
-    await runAction(async () => {
+    setBusy(true);
+    setError(null);
+    setFeedback(null);
+    setDbModalError(null);
+    try {
+      const body = developerPassword
+        ? JSON.stringify({ developer_password: developerPassword, developer_concern_acknowledged: true })
+        : undefined;
       const res = await apiFetch<{
         incident_status: string;
         recovery?: { action_key: string; status: string; error_message?: string | null } | null;
         verification?: { status: string; outcome: string; summary: string } | null;
-      }>(`/api/incidents/${id}/recover`, { method: 'POST' });
+      }>(`/api/incidents/${id}/recover`, { method: 'POST', body });
       const actionNote = res.recovery ? `${res.recovery.action_key} (${res.recovery.status})` : 'no action';
       const verNote = res.verification ? `Verification ${res.verification.status} (${res.verification.outcome})` : '';
       setFeedback(`AI Recovery: ${actionNote}. ${verNote}`.trim());
+      setDbPromptMode(null);
       await load();
-    });
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'developer_password_required') {
+        if (developerPassword) setDbModalError(err.message);
+        else setDbPromptMode({ type: 'recover' });
+      } else {
+        setError(err instanceof Error ? err.message : 'Recovery failed');
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleAiRecover() {
+    const isDb =
+      detail?.incident.affected_services.includes('demo-postgres') ||
+      detail?.incident.title.toLowerCase().includes('postgresql') ||
+      detail?.incident.title.toLowerCase().includes('database');
+    if (isDb) {
+      setDbModalError(null);
+      setDbPromptMode({ type: 'recover' });
+      return;
+    }
+    void executeAiRecover();
   }
 
   async function handleGenerateReport() {
@@ -382,6 +442,23 @@ export function IncidentDetailPage() {
           </div>
         </div>
       </div>
+      <DbRecoveryModal
+        open={Boolean(dbPromptMode)}
+        title={`Developer Consent Required — ${incident.incident_code}`}
+        busy={busy}
+        error={dbModalError}
+        onCancel={() => {
+          setDbPromptMode(null);
+          setDbModalError(null);
+        }}
+        onConfirm={async (pwd) => {
+          if (dbPromptMode?.type === 'execute' && dbPromptMode.execId) {
+            await executeApproved(dbPromptMode.execId, pwd);
+          } else {
+            await executeAiRecover(pwd);
+          }
+        }}
+      />
     </div>
   );
 }

@@ -341,7 +341,21 @@ async def evaluate_and_detect_anomalies(
 
     detected_anomalies: list[dict[str, Any]] = []
 
-    # 1. Service health probe failures
+    # 1. Service health probe failures (and resolve stale health alerts for currently healthy services)
+    healthy_fps = [f"{workspace_id}:{s.slug}:service_health_status" for s in services if s.status == "healthy"]
+    if healthy_fps:
+        stale_health_alerts = (
+            await db.execute(
+                select(Alert).where(
+                    Alert.workspace_id == workspace_id,
+                    Alert.fingerprint.in_(healthy_fps),
+                    Alert.status == "firing",
+                )
+            )
+        ).scalars().all()
+        for stale in stale_health_alerts:
+            stale.status = "resolved"
+
     for svc in services:
         if svc.status in ("down", "degraded"):
             detected_anomalies.append(

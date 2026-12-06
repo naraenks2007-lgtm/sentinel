@@ -9,9 +9,10 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { DbRecoveryModal } from '../components/DbRecoveryModal';
 import { EmptyState } from '../components/EmptyState';
 import { StatusBadge } from '../components/StatusBadge';
-import { apiFetch } from '../services/api';
+import { ApiError, apiFetch } from '../services/api';
 import type { DashboardSummary } from '../types/sentinel';
 
 interface TimeseriesPoint {
@@ -49,6 +50,8 @@ export function DashboardPage() {
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
   const [recoveringId, setRecoveringId] = useState<string | null>(null);
+  const [dbTarget, setDbTarget] = useState<{ id: string; code: string } | null>(null);
+  const [dbModalError, setDbModalError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -72,6 +75,10 @@ export function DashboardPage() {
 
   useEffect(() => {
     load(true);
+    const timer = setInterval(() => {
+      load(false);
+    }, 10000);
+    return () => clearInterval(timer);
   }, []);
 
   async function handleRunDetection() {
@@ -84,23 +91,43 @@ export function DashboardPage() {
     }
   }
 
-  async function handleRecoverIncident(incId: string, code: string) {
+  async function executeRecoverIncident(incId: string, code: string, developerPassword?: string) {
     setRecoveringId(incId);
     setFeedback(null);
+    setDbModalError(null);
     try {
+      const body = developerPassword
+        ? JSON.stringify({ developer_password: developerPassword, developer_concern_acknowledged: true })
+        : undefined;
       const res = await apiFetch<{
         recovery?: { action_key: string; status: string } | null;
         verification?: { status: string; outcome: string } | null;
-      }>(`/api/incidents/${incId}/recover`, { method: 'POST' });
+      }>(`/api/incidents/${incId}/recover`, { method: 'POST', body });
       const act = res.recovery ? `${res.recovery.action_key} (${res.recovery.status})` : 'checked';
       const ver = res.verification ? `Verification: ${res.verification.status}` : '';
       setFeedback(`${code}: ${act}. ${ver}`.trim());
+      setDbTarget(null);
       await load(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : `Failed to recover ${code}`);
+      if (err instanceof ApiError && err.code === 'developer_password_required') {
+        if (developerPassword) setDbModalError(err.message);
+        else setDbTarget({ id: incId, code });
+      } else {
+        setError(err instanceof Error ? err.message : `Failed to recover ${code}`);
+      }
     } finally {
       setRecoveringId(null);
     }
+  }
+
+  function handleRecoverIncident(inc: ActivityData['recent_incidents'][number]) {
+    const t = inc.title.toLowerCase();
+    if (t.includes('postgresql') || t.includes('database') || t.includes('demo-postgres')) {
+      setDbModalError(null);
+      setDbTarget({ id: inc.id, code: inc.incident_code });
+      return;
+    }
+    void executeRecoverIncident(inc.id, inc.incident_code);
   }
 
   if (loading) return <div className="text-sm text-slate-400">Loading operational telemetry...</div>;
@@ -280,7 +307,7 @@ export function DashboardPage() {
                     <StatusBadge label={inc.status} />
                     {inc.status !== 'resolved' && (
                       <button
-                        onClick={() => handleRecoverIncident(inc.id, inc.incident_code)}
+                        onClick={() => handleRecoverIncident(inc)}
                         disabled={recoveringId === inc.id}
                         className="inline-flex items-center gap-1 rounded bg-amber-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-amber-500 disabled:opacity-50"
                       >
@@ -312,6 +339,19 @@ export function DashboardPage() {
           )}
         </div>
       </div>
+      <DbRecoveryModal
+        open={Boolean(dbTarget)}
+        title={dbTarget ? `Developer Consent Required — ${dbTarget.code}` : undefined}
+        busy={Boolean(dbTarget && recoveringId === dbTarget.id)}
+        error={dbModalError}
+        onCancel={() => {
+          setDbTarget(null);
+          setDbModalError(null);
+        }}
+        onConfirm={async (pwd) => {
+          if (dbTarget) await executeRecoverIncident(dbTarget.id, dbTarget.code, pwd);
+        }}
+      />
     </div>
   );
 }

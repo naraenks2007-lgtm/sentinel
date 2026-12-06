@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { OctagonX, Play, ShieldCheck, XCircle } from 'lucide-react';
+import { DbRecoveryModal } from '../components/DbRecoveryModal';
 import { StatusBadge } from '../components/StatusBadge';
-import { apiFetch } from '../services/api';
+import { ApiError, apiFetch } from '../services/api';
 import type { IncidentItem, RecoveryExecution, RemediationAction } from '../types/sentinel';
 
 export function RecoveryPage() {
@@ -12,6 +13,8 @@ export function RecoveryPage() {
   const [selectedAction, setSelectedAction] = useState('restore_demo_config');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [dbExecId, setDbExecId] = useState<string | null>(null);
+  const [dbModalError, setDbModalError] = useState<string | null>(null);
 
   async function load() {
     const [a, e, i] = await Promise.all([
@@ -54,15 +57,39 @@ export function RecoveryPage() {
     }
   }
 
-  async function actOnExecution(id: string, action: 'approve' | 'reject' | 'execute' | 'stop') {
+  async function actOnExecution(
+    id: string,
+    action: 'approve' | 'reject' | 'execute' | 'stop',
+    developerPassword?: string
+  ) {
+    if (action === 'execute' && !developerPassword) {
+      const execObj = executions.find((x) => x.id === id);
+      if (execObj && (execObj.target_service === 'demo-postgres' || execObj.action_key === 'recycle_demo_db_connections')) {
+        setDbModalError(null);
+        setDbExecId(id);
+        return;
+      }
+    }
     setBusy(true);
     setError(null);
+    setDbModalError(null);
     try {
-      const body = action === 'approve' || action === 'reject' ? JSON.stringify({ comment: `Operator ${action}` }) : undefined;
+      let body: string | undefined;
+      if (action === 'approve' || action === 'reject') {
+        body = JSON.stringify({ comment: `Operator ${action}` });
+      } else if (action === 'execute' && developerPassword) {
+        body = JSON.stringify({ developer_password: developerPassword, developer_concern_acknowledged: true });
+      }
       await apiFetch(`/api/recovery/${id}/${action}`, { method: 'POST', body });
+      setDbExecId(null);
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Operation failed');
+      if (err instanceof ApiError && err.code === 'developer_password_required') {
+        if (developerPassword) setDbModalError(err.message);
+        else setDbExecId(id);
+      } else {
+        setError(err instanceof Error ? err.message : 'Operation failed');
+      }
     } finally {
       setBusy(false);
     }
@@ -165,6 +192,18 @@ export function RecoveryPage() {
           ))}
         </div>
       </div>
+      <DbRecoveryModal
+        open={Boolean(dbExecId)}
+        busy={busy}
+        error={dbModalError}
+        onCancel={() => {
+          setDbExecId(null);
+          setDbModalError(null);
+        }}
+        onConfirm={async (pwd) => {
+          if (dbExecId) await actOnExecution(dbExecId, 'execute', pwd);
+        }}
+      />
     </div>
   );
 }

@@ -18,6 +18,7 @@ os.environ.setdefault("HINDSIGHT_API_KEY", "")
 os.environ.setdefault("OLLAMA_ENABLED", "false")
 os.environ.setdefault("LLM_PRIMARY_PROVIDER", "groq")
 os.environ.setdefault("AUTO_HEAL_ON_INCIDENT", "false")
+os.environ.setdefault("DB_RECOVERY_PASSWORD_ENABLED", "false")
 
 from app.core.security import create_access_token, hash_password
 from app.database.base import Base

@@ -1,6 +1,6 @@
 """Controlled recovery catalog, proposals, human approvals, execution, and emergency stop."""
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,6 +18,7 @@ from app.recovery.engine import (
 )
 from app.schemas.recovery import (
     ApprovalDecisionRequest,
+    ExecuteRecoveryRequest,
     RecoveryExecutionResponse,
     RecoveryProposalRequest,
     RemediationActionResponse,
@@ -106,6 +107,7 @@ async def reject_recovery(
 @router.post("/{execution_id}/execute", response_model=RecoveryExecutionResponse)
 async def execute_recovery(
     execution_id: str,
+    payload: ExecuteRecoveryRequest | None = Body(default=None),
     workspace: Workspace = Depends(get_active_workspace),
     user: User = Depends(require_role("operator")),
     db: AsyncSession = Depends(get_db),
@@ -115,6 +117,8 @@ async def execute_recovery(
         execution_id=execution_id,
         workspace_id=workspace.id,
         executor_user=user,
+        developer_password=payload.developer_password if payload else None,
+        developer_concern_acknowledged=payload.developer_concern_acknowledged if payload else False,
     )
     return RecoveryExecutionResponse.model_validate(execution)
 
